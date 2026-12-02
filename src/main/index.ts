@@ -1,0 +1,717 @@
+import {
+  app,
+  BrowserWindow,
+  clipboard,
+  ipcMain,
+  Menu,
+  nativeImage,
+  Notification,
+  screen,
+  shell,
+  Tray
+} from 'electron';
+import path from 'node:path';
+import {
+  AirPlayConfig,
+  AppSettings,
+  AppStateSnapshot,
+  BridgeEvent,
+  CallRecord,
+  DeviceInfo,
+  MockActionType
+} from '../shared/types';
+import { LocalStore } from './services/LocalStore';
+import { BleBridgeManager } from './services/BleBridgeManager';
+import { AirPlayManager } from './services/AirPlayManager';
+import { MockDeviceSimulator } from './services/MockDeviceSimulator';
+import { extractOtpCode } from '../shared/otp';
+
+const PROJECT_ROOT = path.resolve(__dirname, '..', '..');
+
+let mainWindow: BrowserWindow | null = null;
+let toastWindow: BrowserWindow | null = null;
+let toastHideTimer: NodeJS.Timeout | null = null;
+let lastToastCopyText = '';
+let tray: Tray | null = null;
+let isQuitting = false;
+
+let store: LocalStore;
+let bleBridge: BleBridgeManager;
+let airplayManager: AirPlayManager;
+let mockSim: MockDeviceSimulator;
+
+let devices: DeviceInfo[] = [];
+let activeDevice: DeviceInfo | null = null;
+let activeCall: CallRecord | null = null;
+let hasAttemptedAutoConnect = false;
+let hasTriggeredInitialSync = false;
+let syncingHistory = false;
+let disconnectDebounceTimer: NodeJS.Timeout | null = null;
+
+function buildSnapshot(): AppStateSnapshot {
+  const settings = store.getSettings();
+  const visibleDevices = settings.mockMode ? [mockSim.getDevice()] : devices;
+  const currentActive = settings.mockMode ? mockSim.getDevice() : activeDevice;
+
+  return {
+    devices: visibleDevices,
+    activeDevice: currentActive,
+    notifications: store.getNotifications(),
+    smsThreads: store.getSmsThreads(),
+    callHistory: store.getCallHistory(),
+    contacts: store.getContacts(),
+    activeCall,
+    airplay: airplayManager.getStatus(),
+    settings,
+    bridgeHealthy: settings.mockMode ? true : bleBridge.isHealthy(),
+    bridgeStatusText: settings.mockMode
+      ? '模拟调试模式已开启（无需真机即可全功能演示）'
+      : bleBridge.getStatusText(),
+    syncingHistory
+  };
+}
+
+function broadcastState(): void {
+  const snapshot = buildSnapshot();
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('pb:state-changed', snapshot);
+  }
+  updateTrayMenu();
+}
+
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function showFloatingToast(title: string, body: string): void {
+  const workArea = screen.getPrimaryDisplay().workArea;
+  const width = 360;
+  const height = 116;
+  const x = workArea.x + workArea.width - width - 16;
+  const y = workArea.y + workArea.height - height - 16;
+
+  const otp = extractOtpCode(body);
+  lastToastCopyText = otp ?? body;
+  const actionHint = otp ? `点击复制验证码：${otp}` : '点击复制整条消息';
+
+  if (!toastWindow || toastWindow.isDestroyed()) {
+    toastWindow = new BrowserWindow({
+      width,
+      height,
+      x,
+      y,
+      frame: false,
+      transparent: true,
+      alwaysOnTop: true,
+      skipTaskbar: true,
+      resizable: false,
+      movable: false,
+      show: false,
+      webPreferences: {
+        contextIsolation: true,
+        nodeIntegration: false
+      }
+    });
+    toastWindow.setAlwaysOnTop(true, 'screen-saver');
+    toastWindow.webContents.on('will-navigate', (event, url) => {
+      event.preventDefault();
+      if (url.startsWith('phonebridge://copy') && lastToastCopyText) {
+        clipboard.writeText(lastToastCopyText);
+      }
+      if (toastHideTimer) {
+        clearTimeout(toastHideTimer);
+        toastHideTimer = null;
+      }
+      if (toastWindow && !toastWindow.isDestroyed()) {
+        toastWindow.hide();
+      }
+    });
+    toastWindow.on('closed', () => {
+      toastWindow = null;
+    });
+  } else {
+    toastWindow.setBounds({ x, y, width, height });
+  }
+
+  const html = `<!doctype html><html><head><meta charset="utf-8"><style>
+    html,body{margin:0;padding:0;background:transparent;font-family:"Segoe UI Variable","Microsoft YaHei UI",sans-serif;overflow:hidden;user-select:none;}
+    .card{position:relative;box-sizing:border-box;width:360px;height:116px;background:rgba(33,29,28,0.97);border:1px solid rgba(240,138,108,0.52);border-radius:14px;padding:12px 34px 10px 16px;color:#f5f2f0;box-shadow:0 12px 28px rgba(0,0,0,0.48);display:flex;flex-direction:column;justify-content:space-between;cursor:pointer;}
+    .card:hover{background:rgba(44,38,36,0.98);border-color:rgba(240,138,108,0.85);}
+    .close{position:absolute;top:8px;right:10px;width:22px;height:22px;border-radius:6px;border:none;background:transparent;color:#a89f9a;font-size:14px;line-height:22px;text-align:center;cursor:pointer;}
+    .close:hover{background:rgba(255,255,255,0.1);color:#fff;}
+    .hdr{display:flex;align-items:center;gap:8px;}
+    .dot{width:8px;height:8px;border-radius:999px;background:#f08a6c;flex-shrink:0;}
+    .title{font-size:13px;font-weight:600;color:#f9b59f;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+    .body{font-size:12.5px;line-height:1.4;color:#e8e1dc;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;}
+    .hint{font-size:11px;color:${otp ? '#f7a890' : '#a39a95'};font-weight:${otp ? '600' : '400'};}
+  </style></head><body>
+    <div class="card" onclick="location.href='phonebridge://copy'">
+      <button class="close" title="仅关闭提示" onclick="event.stopPropagation();location.href='phonebridge://dismiss'">×</button>
+      <div class="hdr"><span class="dot"></span><div class="title">${escapeHtml(title)}</div></div>
+      <div class="body">${escapeHtml(body)}</div>
+      <div class="hint">${escapeHtml(actionHint)}</div>
+    </div>
+  </body></html>`;
+
+  void toastWindow.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`);
+  toastWindow.showInactive();
+
+  if (toastHideTimer) clearTimeout(toastHideTimer);
+  toastHideTimer = setTimeout(() => {
+    toastHideTimer = null;
+    if (toastWindow && !toastWindow.isDestroyed()) {
+      toastWindow.hide();
+    }
+  }, 10000);
+}
+
+function showDesktopToast(title: string, body: string): void {
+  if (!store.getSettings().desktopNotifications) return;
+  showFloatingToast(title, body);
+  if (Notification.isSupported()) {
+    const toast = new Notification({ title, body, silent: false });
+    toast.on('click', () => {
+      if (mainWindow) {
+        mainWindow.show();
+        mainWindow.focus();
+      }
+    });
+    toast.show();
+  }
+}
+
+function createTrayIcon(): Electron.NativeImage {
+  const pngPath = path.join(PROJECT_ROOT, 'resources', 'icon.png');
+  return nativeImage.createFromPath(pngPath).resize({ width: 16, height: 16 });
+}
+
+function updateTrayMenu(): void {
+  if (!tray) return;
+  const snap = buildSnapshot();
+  const statusLabel = snap.activeDevice?.connected
+    ? `${snap.activeDevice.name} · 已连接${snap.activeDevice.batteryLevel != null ? ` (${snap.activeDevice.batteryLevel}%)` : ''}`
+    : '未连接手机';
+
+  const menu = Menu.buildFromTemplate([
+    { label: `PhoneBridge — ${statusLabel}`, enabled: false },
+    { type: 'separator' },
+    {
+      label: '打开主界面',
+      click: () => {
+        mainWindow?.show();
+        mainWindow?.focus();
+      }
+    },
+    {
+      label: snap.airplay.running ? '停止 AirPlay 无线投屏' : '开启 AirPlay 无线投屏',
+      click: () => {
+        if (snap.airplay.running) {
+          airplayManager.stop();
+        } else {
+          void airplayManager.start(snap.settings.mockMode);
+        }
+      }
+    },
+    { type: 'separator' },
+    {
+      label: '退出 PhoneBridge',
+      click: () => {
+        isQuitting = true;
+        app.quit();
+      }
+    }
+  ]);
+  tray.setContextMenu(menu);
+}
+
+function setupTray(): void {
+  tray = new Tray(createTrayIcon());
+  tray.setToolTip('PhoneBridge — 无线手机连接');
+  tray.on('double-click', () => {
+    mainWindow?.show();
+    mainWindow?.focus();
+  });
+  updateTrayMenu();
+}
+
+function handleBridgeEvent(evt: BridgeEvent): void {
+  if (store.getSettings().mockMode) return;
+
+  switch (evt.type) {
+    case 'ready': {
+      // Seed already-persisted MAP SMS handles so the bridge only fetches truly new SMS
+      const knownHandles: string[] = [];
+      for (const thread of store.getSmsThreads()) {
+        for (const msg of thread.messages) {
+          if (msg.id.startsWith('map-')) {
+            knownHandles.push(msg.id.slice(4));
+          }
+        }
+      }
+      if (knownHandles.length > 0) {
+        bleBridge.send({ type: 'seed_known_handles', handles: knownHandles });
+      }
+      bleBridge.send({ type: 'list_devices' });
+      break;
+    }
+    case 'device_list':
+      devices = evt.devices ?? [];
+      if (devices.length > 0) {
+        const lastId = store.getSettings().lastDeviceId;
+        const matched =
+          (activeDevice &&
+            (devices.find((d) => d.id === activeDevice!.id) ??
+              devices.find((d) => d.name === activeDevice!.name))) ??
+          devices.find((d) => d.id === lastId) ??
+          devices[0];
+        activeDevice = matched;
+
+        if (!hasAttemptedAutoConnect && activeDevice && activeDevice.platform === 'ios') {
+          hasAttemptedAutoConnect = true;
+          bleBridge.send({ type: 'connect', deviceId: activeDevice.id });
+        }
+      } else {
+        activeDevice = null;
+      }
+      break;
+    case 'connection_state': {
+      const target = devices.find(
+        (d) => d.id === evt.deviceId || d.id === `ble|${evt.deviceId}` || d.name === evt.deviceName
+      );
+      if (evt.connected) {
+        if (disconnectDebounceTimer) {
+          clearTimeout(disconnectDebounceTimer);
+          disconnectDebounceTimer = null;
+        }
+        if (target) {
+          target.connected = true;
+          target.ancsReady = Boolean(evt.ancsReady);
+          target.lastSeenAt = evt.timestamp || new Date().toISOString();
+          activeDevice = target;
+        } else if (evt.deviceId) {
+          activeDevice = {
+            id: evt.deviceId,
+            name: evt.deviceName || 'iPhone',
+            platform: 'ios',
+            connected: true,
+            paired: true,
+            batteryLevel: null,
+            lastSeenAt: evt.timestamp || new Date().toISOString(),
+            transport: 'ble-ancs',
+            ancsReady: Boolean(evt.ancsReady)
+          };
+        }
+        if (!hasTriggeredInitialSync) {
+          hasTriggeredInitialSync = true;
+          const hasLocalCache =
+            store.getContacts().length > 0 || store.getSmsThreads().length > 0;
+          bleBridge.send({ type: hasLocalCache ? 'sync_sms_quick' : 'sync_history' });
+        }
+      } else {
+        // Debounce transient 1-2s BLE radio blips (e.g. during RFCOMM MAP activity)
+        if (!disconnectDebounceTimer) {
+          disconnectDebounceTimer = setTimeout(() => {
+            disconnectDebounceTimer = null;
+            if (target) {
+              target.connected = false;
+              target.ancsReady = false;
+            }
+            if (activeDevice && (activeDevice.id === evt.deviceId || activeDevice.id === `ble|${evt.deviceId}`)) {
+              activeDevice.connected = false;
+              activeDevice.ancsReady = false;
+            }
+            broadcastState();
+          }, 4000);
+        }
+      }
+      break;
+    }
+    case 'contacts_synced': {
+      if (Array.isArray(evt.contacts)) {
+        store.setContacts(evt.contacts);
+      }
+      break;
+    }
+    case 'calls_synced': {
+      if (Array.isArray(evt.calls)) {
+        store.mergeSyncedCalls(evt.calls);
+      }
+      break;
+    }
+    case 'sms_synced': {
+      if (Array.isArray(evt.smsList)) {
+        const isInc = Boolean(evt.incremental);
+        const newlyAdded = store.mergeSyncedSms(evt.smsList, isInc);
+        if (isInc && newlyAdded.length > 0) {
+          for (const msg of newlyAdded) {
+            store.addNotification({
+              uid: Date.now() % 100000000,
+              deviceId: activeDevice?.id ?? 'ios',
+              appId: 'com.apple.MobileSMS',
+              appName: '信息',
+              category: 'social',
+              title: msg.sender,
+              message: msg.body,
+              timestamp: msg.timestamp
+            });
+            showDesktopToast(`新短信 · ${msg.sender}`, msg.body);
+          }
+        }
+      }
+      break;
+    }
+    case 'sync_status': {
+      syncingHistory = Boolean(evt.syncing);
+      break;
+    }
+    case 'battery_update': {
+      const target = devices.find(
+        (d) => d.id === evt.deviceId || d.id === `ble|${evt.deviceId}`
+      );
+      if (target) target.batteryLevel = evt.batteryLevel ?? null;
+      if (
+        activeDevice &&
+        (activeDevice.id === evt.deviceId || activeDevice.id === `ble|${evt.deviceId}`)
+      ) {
+        activeDevice.batteryLevel = evt.batteryLevel ?? null;
+      }
+      break;
+    }
+    case 'notification_added': {
+      if (evt.notification) {
+        const { notification, smsMessage } = store.addNotification(evt.notification);
+        if (smsMessage) {
+          showDesktopToast(`新短信 · ${smsMessage.sender}`, smsMessage.body);
+        } else {
+          showDesktopToast(`${notification.appName} · ${notification.title}`, notification.message);
+        }
+      }
+      break;
+    }
+    case 'notification_removed': {
+      if (typeof evt.uid === 'number') {
+        store.dismissNotification(evt.uid);
+      }
+      break;
+    }
+    case 'incoming_call': {
+      if (typeof evt.uid === 'number') {
+        activeCall = store.addIncomingCall(
+          evt.uid,
+          evt.caller || '未知来电',
+          evt.subtitle,
+          evt.timestamp
+        );
+        showDesktopToast('来电提醒', `${activeCall.caller} 正在呼叫您的 iPhone`);
+        if (mainWindow && mainWindow.isMinimized()) {
+          mainWindow.restore();
+        }
+      }
+      break;
+    }
+    case 'call_ended': {
+      if (typeof evt.uid === 'number') {
+        const nextStatus = activeCall?.status === 'ringing' ? 'missed' : 'ended';
+        store.updateCallStatus(evt.uid, nextStatus);
+        if (activeCall?.uid === evt.uid) {
+          activeCall = null;
+        }
+      }
+      break;
+    }
+    case 'error': {
+      if (activeDevice && evt.message) {
+        activeDevice.errorHint = evt.message;
+      }
+      break;
+    }
+    default:
+      break;
+  }
+
+  broadcastState();
+}
+
+function registerIpcHandlers(): void {
+  ipcMain.handle('pb:get-state', () => buildSnapshot());
+
+  ipcMain.handle('pb:list-devices', () => {
+    if (!store.getSettings().mockMode) {
+      bleBridge.send({ type: 'list_devices' });
+    }
+    broadcastState();
+  });
+
+  ipcMain.handle('pb:connect-device', (_e, deviceId: string) => {
+    store.updateSettings({ lastDeviceId: deviceId });
+    if (store.getSettings().mockMode) {
+      if (!mockSim.getDevice().connected) mockSim.toggleConnect();
+    } else {
+      const target = devices.find((d) => d.id === deviceId);
+      if (target) {
+        target.errorHint = undefined;
+        activeDevice = target;
+      }
+      bleBridge.send({ type: 'connect', deviceId });
+    }
+    broadcastState();
+  });
+
+  ipcMain.handle('pb:disconnect-device', () => {
+    if (store.getSettings().mockMode) {
+      if (mockSim.getDevice().connected) mockSim.toggleConnect();
+    } else {
+      bleBridge.send({ type: 'disconnect' });
+    }
+    broadcastState();
+  });
+
+  ipcMain.handle('pb:refresh-battery', () => {
+    if (store.getSettings().mockMode) {
+      mockSim.randomizeBattery();
+    } else {
+      bleBridge.send({ type: 'refresh_battery' });
+    }
+    broadcastState();
+  });
+
+  ipcMain.handle('pb:sync-history', () => {
+    if (!store.getSettings().mockMode) {
+      bleBridge.send({ type: 'sync_history' });
+    }
+    broadcastState();
+  });
+
+  ipcMain.handle('pb:dismiss-notification', (_e, uid: number) => {
+    store.dismissNotification(uid);
+    if (!store.getSettings().mockMode) {
+      bleBridge.send({ type: 'perform_action', uid, action: 'negative' });
+    }
+    broadcastState();
+  });
+
+  ipcMain.handle('pb:clear-all-notifications', () => {
+    const uids = store.clearAllNotifications();
+    if (!store.getSettings().mockMode) {
+      for (const uid of uids.slice(0, 20)) {
+        bleBridge.send({ type: 'perform_action', uid, action: 'negative' });
+      }
+    }
+    broadcastState();
+  });
+
+  ipcMain.handle('pb:mark-thread-read', (_e, threadId: string) => {
+    store.markThreadRead(threadId);
+    broadcastState();
+  });
+
+  ipcMain.handle('pb:respond-call', (_e, uid: number, action: 'positive' | 'negative') => {
+    if (!store.getSettings().mockMode) {
+      bleBridge.send({ type: 'perform_action', uid, action });
+    }
+    const status = action === 'positive' ? 'answered' : 'declined';
+    const updated = store.updateCallStatus(uid, status);
+    if (activeCall?.uid === uid) {
+      activeCall = action === 'positive' ? updated : null;
+      if (action === 'positive') {
+        setTimeout(() => {
+          if (activeCall?.uid === uid) {
+            store.updateCallStatus(uid, 'ended');
+            activeCall = null;
+            broadcastState();
+          }
+        }, 4000);
+      }
+    }
+    broadcastState();
+  });
+
+  ipcMain.handle('pb:start-airplay', async () => {
+    await airplayManager.start(store.getSettings().mockMode);
+    broadcastState();
+  });
+
+  ipcMain.handle('pb:stop-airplay', () => {
+    airplayManager.stop();
+    broadcastState();
+  });
+
+  ipcMain.handle('pb:check-airplay-env', async () => {
+    await airplayManager.checkEnvironment();
+    broadcastState();
+  });
+
+  ipcMain.handle('pb:update-airplay-config', (_e, config: AirPlayConfig) => {
+    store.updateSettings({ airplay: config });
+    airplayManager.updateConfig(config);
+    broadcastState();
+  });
+
+  ipcMain.handle('pb:update-settings', (_e, patch: Partial<AppSettings>) => {
+    const prevMock = store.getSettings().mockMode;
+    const next = store.updateSettings(patch);
+    if (prevMock !== next.mockMode && !next.mockMode) {
+      bleBridge.send({ type: 'list_devices' });
+    }
+    broadcastState();
+  });
+
+  ipcMain.handle('pb:clear-all-history', () => {
+    store.clearAllHistory();
+    activeCall = null;
+    broadcastState();
+  });
+
+  ipcMain.handle('pb:trigger-mock', (_e, action: MockActionType) => {
+    if (!store.getSettings().mockMode) {
+      store.updateSettings({ mockMode: true });
+    }
+    switch (action) {
+      case 'toggle_connect':
+        mockSim.toggleConnect();
+        break;
+      case 'random_battery':
+        mockSim.randomizeBattery();
+        break;
+      case 'send_notification':
+      case 'send_sms_otp':
+      case 'send_sms_chat': {
+        const sample = mockSim.createSampleNotification(action);
+        const { notification, smsMessage } = store.addNotification(sample);
+        if (smsMessage) {
+          showDesktopToast(`新短信 · ${smsMessage.sender}`, smsMessage.body);
+        } else {
+          showDesktopToast(`${notification.appName} · ${notification.title}`, notification.message);
+        }
+        break;
+      }
+      case 'incoming_call': {
+        const call = mockSim.createSampleIncomingCall();
+        activeCall = store.addIncomingCall(call.uid, call.caller, call.subtitle, call.timestamp);
+        showDesktopToast('来电提醒', `${call.caller} 正在呼叫您的 iPhone`);
+        break;
+      }
+      case 'toggle_airplay_client':
+        airplayManager.toggleMockClient();
+        break;
+    }
+    broadcastState();
+  });
+
+  ipcMain.handle('pb:open-bluetooth-settings', () => {
+    void shell.openExternal('ms-settings:bluetooth');
+  });
+
+  ipcMain.handle('pb:open-external-url', (_e, url: string) => {
+    if (/^https?:\/\//i.test(url)) {
+      void shell.openExternal(url);
+    }
+  });
+
+  ipcMain.handle('pb:copy-clipboard', (_e, text: string) => {
+    clipboard.writeText(text);
+  });
+
+  ipcMain.handle('pb:minimize-to-tray', () => {
+    mainWindow?.hide();
+  });
+}
+
+function createWindow(): void {
+  const windowIcon = path.join(PROJECT_ROOT, 'resources', 'icon.png');
+  mainWindow = new BrowserWindow({
+    width: 1180,
+    height: 760,
+    minWidth: 940,
+    minHeight: 620,
+    icon: windowIcon,
+    backgroundColor: '#1b1817',
+    titleBarStyle: 'hidden',
+    titleBarOverlay: {
+      color: '#1b1817',
+      symbolColor: '#d6cfc9',
+      height: 40
+    },
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false
+    }
+  });
+
+  const devUrl = process.env.VITE_DEV_SERVER_URL;
+  if (devUrl) {
+    void mainWindow.loadURL(devUrl);
+  } else {
+    void mainWindow.loadFile(path.join(__dirname, '..', 'renderer', 'index.html'));
+  }
+
+  // Close (X) button exits the entire app cleanly; minimize keeps taskbar + tray icons
+  mainWindow.on('close', () => {
+    isQuitting = true;
+    app.quit();
+  });
+
+  mainWindow.on('closed', () => {
+    mainWindow = null;
+  });
+}
+
+app.whenReady().then(async () => {
+  // Use process.execPath so Windows 11 displays Electron Notification toasts in dev mode
+  app.setAppUserModelId(process.execPath);
+
+  const dataPath = path.join(app.getPath('userData'), 'phone-bridge-data.json');
+  store = new LocalStore(dataPath);
+  mockSim = new MockDeviceSimulator();
+  airplayManager = new AirPlayManager(PROJECT_ROOT, store.getSettings().airplay);
+  bleBridge = new BleBridgeManager(PROJECT_ROOT);
+
+  bleBridge.on('event', handleBridgeEvent);
+  bleBridge.on('status', () => broadcastState());
+  airplayManager.on('update', () => broadcastState());
+
+  registerIpcHandlers();
+  setupTray();
+  createWindow();
+
+  await airplayManager.checkEnvironment();
+  bleBridge.start();
+
+  // Incremental MAP SMS polling every 12s (independent of BLE sleep state) + BLE auto-reconnect every 24s
+  let pollTick = 0;
+  setInterval(() => {
+    pollTick += 1;
+    if (store.getSettings().mockMode || syncingHistory) return;
+    if (activeDevice) {
+      bleBridge.send({ type: 'sync_sms_quick' });
+      if (!activeDevice.connected && pollTick % 2 === 0) {
+        bleBridge.send({ type: 'connect', deviceId: activeDevice.id });
+      }
+    }
+  }, 12000);
+
+  app.on('activate', () => {
+    if (BrowserWindow.getAllWindows().length === 0) {
+      createWindow();
+    } else {
+      mainWindow?.show();
+    }
+  });
+});
+
+app.on('before-quit', () => {
+  isQuitting = true;
+  bleBridge?.stop();
+  airplayManager?.stop();
+});
+
+app.on('window-all-closed', () => {
+  if (process.platform !== 'darwin' && !store?.getSettings().minimizeToTray) {
+    app.quit();
+  }
+});

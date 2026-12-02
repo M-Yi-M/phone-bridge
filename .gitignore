@@ -1,0 +1,16 @@
+# Dependencies
+node_modules/
+
+# Build outputs
+dist/
+bridge-ble/bin/
+bridge-ble/obj/
+
+# Large downloaded runtime binaries (reproducible via build:ble & README)
+resources/ble-bridge/
+resources/uxplay/
+
+# Logs & OS files
+*.log
+.DS_Store
+Thumbs.db
