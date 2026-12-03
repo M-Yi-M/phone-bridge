@@ -28,7 +28,14 @@ import { AndroidLanBridge, AndroidLanConnectedDevice } from './services/AndroidL
 import { MockDeviceSimulator } from './services/MockDeviceSimulator';
 import { extractOtpCode } from '../shared/otp';
 
+// Prevent Windows Chromium GPU 256px tile tearing/text clipping in dark scrollable chat bubbles.
+app.disableHardwareAcceleration();
+
 const PROJECT_ROOT = path.resolve(__dirname, '..', '..');
+
+function getResourcesDir(projectRoot: string): string {
+  return app.isPackaged ? process.resourcesPath : path.join(projectRoot, 'resources');
+}
 
 let mainWindow: BrowserWindow | null = null;
 let toastWindow: BrowserWindow | null = null;
@@ -247,7 +254,7 @@ function showDesktopToast(title: string, body: string): void {
 }
 
 function createTrayIcon(): Electron.NativeImage {
-  const pngPath = path.join(PROJECT_ROOT, 'resources', 'icon.png');
+  const pngPath = path.join(getResourcesDir(PROJECT_ROOT), 'icon.png');
   return nativeImage.createFromPath(pngPath).resize({ width: 16, height: 16 });
 }
 
@@ -1040,7 +1047,7 @@ function registerIpcHandlers(): void {
 }
 
 function createWindow(): void {
-  const windowIcon = path.join(PROJECT_ROOT, 'resources', 'icon.png');
+  const windowIcon = path.join(getResourcesDir(PROJECT_ROOT), 'icon.png');
   mainWindow = new BrowserWindow({
     width: 1180,
     height: 760,
@@ -1086,7 +1093,7 @@ app.whenReady().then(async () => {
   const dataPath = path.join(app.getPath('userData'), 'phone-bridge-data.json');
   store = new LocalStore(dataPath);
   mockSim = new MockDeviceSimulator();
-  bleBridge = new BleBridgeManager(PROJECT_ROOT);
+  bleBridge = new BleBridgeManager(PROJECT_ROOT, getResourcesDir(PROJECT_ROOT));
   androidLan = new AndroidLanBridge();
 
   bleBridge.on('event', handleBridgeEvent);

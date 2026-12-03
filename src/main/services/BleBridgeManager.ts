@@ -11,10 +11,12 @@ export class BleBridgeManager extends EventEmitter {
   private healthy = false;
   private statusText = '正在初始化蓝牙服务...';
   private readonly projectRoot: string;
+  private readonly resourcesDir: string;
 
-  constructor(projectRoot: string) {
+  constructor(projectRoot: string, resourcesDir?: string) {
     super();
     this.projectRoot = projectRoot;
+    this.resourcesDir = resourcesDir ?? path.join(projectRoot, 'resources');
   }
 
   isHealthy(): boolean {
@@ -28,17 +30,17 @@ export class BleBridgeManager extends EventEmitter {
   start(): void {
     if (this.proc) return;
 
-    const exePath = path.join(this.projectRoot, 'resources', 'ble-bridge', 'PhoneBridge.Ble.exe');
+    const exePath = path.join(this.resourcesDir, 'ble-bridge', 'PhoneBridge.Ble.exe');
     const csprojPath = path.join(this.projectRoot, 'bridge-ble', 'PhoneBridge.Ble.csproj');
     const dotnetExe = this.resolveDotnetPath();
 
     if (fs.existsSync(exePath)) {
-      this.spawnBridge(exePath, []);
+      this.spawnBridge(exePath, [], path.dirname(exePath));
       return;
     }
 
     if (dotnetExe && fs.existsSync(csprojPath)) {
-      this.spawnBridge(dotnetExe, ['run', '--project', csprojPath, '--no-launch-profile']);
+      this.spawnBridge(dotnetExe, ['run', '--project', csprojPath, '--no-launch-profile'], this.projectRoot);
       return;
     }
 
@@ -61,17 +63,21 @@ export class BleBridgeManager extends EventEmitter {
     return null;
   }
 
-  private spawnBridge(command: string, args: string[]): void {
+  private spawnBridge(command: string, args: string[], cwd: string): void {
     try {
       this.statusText = '正在启动 Windows WinRT 蓝牙服务...';
       this.proc = spawn(command, args, {
-        cwd: this.projectRoot,
+        cwd,
         windowsHide: true,
         stdio: ['pipe', 'pipe', 'pipe'],
         env: {
           ...process.env,
           DOTNET_ROOT: process.env.DOTNET_ROOT || path.join(os.homedir(), '.dotnet')
         }
+      });
+
+      this.proc.stdin.on('error', () => {
+        // Ignore EPIPE if the bridge exits while writing a command
       });
 
       const rl = readline.createInterface({ input: this.proc.stdout });

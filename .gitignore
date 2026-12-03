@@ -3,6 +3,8 @@ node_modules/
 
 # Build outputs
 dist/
+release/
+build-resources/
 bridge-ble/bin/
 bridge-ble/obj/
 

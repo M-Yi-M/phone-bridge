@@ -15,6 +15,7 @@ public sealed class ObexClient : IDisposable
     private readonly DataReader _reader;
     private uint? _connectionId;
     private ushort _maxPacketLength = 0xFFFF;
+    private int _disposed;
 
     private const int MaxPutChunkSize = 4096;
 
@@ -245,6 +246,9 @@ public sealed class ObexClient : IDisposable
     {
         try
         {
+            using var disconnectCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            disconnectCts.CancelAfter(TimeSpan.FromSeconds(2));
+
             using var ms = new MemoryStream();
             ms.WriteByte(OpDisconnect);
             ms.Write(new byte[2]);
@@ -253,7 +257,7 @@ public sealed class ObexClient : IDisposable
                 WriteUInt32Header(ms, HdrConnectionId, _connectionId.Value);
             }
             var packet = FinalizePacket(ms);
-            await SendAndReceiveAsync(packet, isConnectResponse: false, ct);
+            await SendAndReceiveAsync(packet, isConnectResponse: false, disconnectCts.Token);
         }
         catch
         {
@@ -266,6 +270,11 @@ public sealed class ObexClient : IDisposable
         bool isConnectResponse,
         CancellationToken ct)
     {
+        using var cancelReg = ct.Register(() =>
+        {
+            try { _socket.Dispose(); } catch { /* force-abort hung WinRT RFCOMM I/O on cancel */ }
+        });
+
         _writer.WriteBytes(packet);
         await _writer.StoreAsync().AsTask(ct);
 
@@ -408,8 +417,9 @@ public sealed class ObexClient : IDisposable
 
     public void Dispose()
     {
-        _writer.Dispose();
-        _reader.Dispose();
-        _socket.Dispose();
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        try { _writer.Dispose(); } catch { /* ignore cleanup error if already disposed */ }
+        try { _reader.Dispose(); } catch { /* ignore cleanup error if already disposed */ }
+        try { _socket.Dispose(); } catch { /* ignore cleanup error if already disposed */ }
     }
 }

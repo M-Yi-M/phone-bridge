@@ -25,6 +25,8 @@ public sealed class PbapMapService
         { 0xBB, 0x58, 0x2B, 0x40, 0x42, 0x0C, 0x11, 0xDB, 0xB0, 0xDE, 0x08, 0x00, 0x20, 0x0C, 0x9A, 0x66 };
 
     private readonly SemaphoreSlim _mapLock = new(1, 1);
+    private readonly object _bgCtsLock = new();
+    private CancellationTokenSource? _bgIncrementalCts;
     private readonly HashSet<string> _knownHandles = new(StringComparer.OrdinalIgnoreCase);
     private string? _lastIncrementalErrorKey;
     private int _suppressedIncrementalErrorCount;
@@ -79,7 +81,25 @@ public sealed class PbapMapService
             return;
         }
 
-        if (!await _mapLock.WaitAsync(TimeSpan.FromSeconds(3)))
+        // Preempt any in-flight background incremental SMS sync so it releases _mapLock immediately.
+        CancellationTokenSource? bgCtsToCancel;
+        lock (_bgCtsLock)
+        {
+            bgCtsToCancel = _bgIncrementalCts;
+        }
+        if (bgCtsToCancel != null)
+        {
+            try
+            {
+                bgCtsToCancel.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+                // Background incremental sync already finished and disposed its CTS.
+            }
+        }
+
+        if (!await _mapLock.WaitAsync(TimeSpan.FromSeconds(6)))
         {
             EmitSmsSent(requestId, success: false, recipient: cleanRecipient, body: body, handle: null, error: "短信同步通道正忙，请稍后重试。");
             return;
@@ -88,7 +108,7 @@ public sealed class PbapMapService
         bool scheduleReplyPoll = false;
         try
         {
-            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(14));
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
             var conn = await ConnectRfcommAsync(MapMasServiceUuid, preferredName, cts.Token);
             bool isAndroid = IsAndroidTarget(preferredName);
             string phoneLabel = isAndroid ? "手机" : "iPhone";
@@ -133,8 +153,6 @@ public sealed class PbapMapService
                 appParams: pushParams,
                 ct: cts.Token);
 
-            await obex.DisconnectAsync(cts.Token);
-
             if (ok)
             {
                 if (!string.IsNullOrWhiteSpace(returnedHandle))
@@ -159,6 +177,18 @@ public sealed class PbapMapService
                 };
                 JsonRpcWriter.EmitLog($"[MAP] 短信发送失败 -> {cleanRecipient}: OBEX 0x{respCode:X2}");
                 EmitSmsSent(requestId, success: false, recipient: cleanRecipient, body: body, handle: null, error: errMsg);
+            }
+
+            // Emit sms_sent immediately after PutAsync so a slow or silent iOS OBEX Disconnect
+            // never delays or falsely fails an already-delivered SMS.
+            try
+            {
+                using var disconnectCts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+                await obex.DisconnectAsync(disconnectCts.Token);
+            }
+            catch
+            {
+                // Ignore disconnect errors/timeouts after result has already been emitted
             }
         }
         catch (OperationCanceledException)
@@ -291,11 +321,23 @@ public sealed class PbapMapService
         {
             return;
         }
+        CancellationTokenSource? bgCts = null;
+        if (incremental)
+        {
+            bgCts = new CancellationTokenSource();
+            lock (_bgCtsLock)
+            {
+                _bgIncrementalCts = bgCts;
+            }
+        }
         try
         {
             if (!incremental)
                 JsonRpcWriter.EmitLog($"[MAP] 开始连接服务 (incremental={incremental})");
-            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(incremental ? 15 : 30));
+            using var timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(incremental ? 15 : 30));
+            using var cts = bgCts != null
+                ? CancellationTokenSource.CreateLinkedTokenSource(timeoutCts.Token, bgCts.Token)
+                : CancellationTokenSource.CreateLinkedTokenSource(timeoutCts.Token);
             var conn = await ConnectRfcommAsync(MapMasServiceUuid, preferredName, cts.Token);
             string mapHint = IsAndroidTarget(preferredName)
                 ? "请在手机蓝牙设置中开启「消息/短信访问」权限"
@@ -408,7 +450,7 @@ public sealed class PbapMapService
                         }
                     }
                 }
-                catch
+                catch (Exception) when (!cts.IsCancellationRequested)
                 {
                     // keep subject fallback
                 }
@@ -433,6 +475,10 @@ public sealed class PbapMapService
             JsonRpcWriter.Emit(new { type = "sms_synced", smsList, incremental, timestamp = DateTime.UtcNow.ToString("O") });
             await obex.DisconnectAsync(cts.Token);
         }
+        catch (Exception) when (bgCts is { IsCancellationRequested: true })
+        {
+            // Preempted by interactive SendSmsAsync; return silently without logging a disconnect error.
+        }
         catch (Exception ex)
         {
             if (incremental)
@@ -454,6 +500,17 @@ public sealed class PbapMapService
         }
         finally
         {
+            if (bgCts != null)
+            {
+                lock (_bgCtsLock)
+                {
+                    if (ReferenceEquals(_bgIncrementalCts, bgCts))
+                    {
+                        _bgIncrementalCts = null;
+                    }
+                }
+                bgCts.Dispose();
+            }
             _mapLock.Release();
         }
     }
@@ -557,43 +614,52 @@ public sealed class PbapMapService
                 foundAnyCandidate = true;
                 string deviceName = string.IsNullOrWhiteSpace(btDev.Name) ? pickedFallbackName : btDev.Name;
 
-                // 1. Try live Uncached SDP service discovery first
-                var uncached = await btDev.GetRfcommServicesForIdAsync(
-                    RfcommServiceId.FromUuid(serviceUuid),
-                    BluetoothCacheMode.Uncached).AsTask(ct);
-
-                if (uncached.Error == BluetoothError.Success && uncached.Services.Count > 0)
+                // 1. Direct UUID connect FIRST via btDev.HostName + "{uuid}" (fastest path on Windows 11 + iPhone/Android, <1s)
+                if (btDev.HostName != null)
                 {
                     try
+                    {
+                        using var directCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                        directCts.CancelAfter(TimeSpan.FromSeconds(5));
+                        var socket = await TryConnectSocketAsync(btDev.HostName, $"{{{serviceUuid}}}", directCts.Token);
+                        return (socket, deviceName);
+                    }
+                    catch (Exception ex) when (!ct.IsCancellationRequested)
+                    {
+                        primaryError = ex;
+                    }
+                }
+
+                // 2. Fallback to live Uncached SDP service discovery
+                RfcommDeviceServicesResult? uncached = null;
+                try
+                {
+                    uncached = await btDev.GetRfcommServicesForIdAsync(
+                        RfcommServiceId.FromUuid(serviceUuid),
+                        BluetoothCacheMode.Uncached).AsTask(ct);
+
+                    if (uncached.Error == BluetoothError.Success && uncached.Services.Count > 0)
                     {
                         var svc = uncached.Services[0];
                         var socket = await TryConnectSocketAsync(svc.ConnectionHostName, svc.ConnectionServiceName, ct);
                         return (socket, deviceName);
                     }
-                    catch (Exception ex) when (!ct.IsCancellationRequested)
+                }
+                catch (Exception ex) when (!ct.IsCancellationRequested)
+                {
+                    if (primaryError == null || (primaryError is OperationCanceledException && ex is not OperationCanceledException))
                     {
                         primaryError = ex;
                     }
-                    finally
+                }
+                finally
+                {
+                    if (uncached != null)
                     {
                         foreach (var svc in uncached.Services)
                         {
                             svc.Dispose();
                         }
-                    }
-                }
-
-                // 2. Direct UUID connect via btDev.HostName + "{uuid}" so Windows resolves the live RFCOMM port dynamically
-                if (btDev.HostName != null)
-                {
-                    try
-                    {
-                        var socket = await TryConnectSocketAsync(btDev.HostName, $"{{{serviceUuid}}}", ct);
-                        return (socket, deviceName);
-                    }
-                    catch (Exception ex) when (!ct.IsCancellationRequested)
-                    {
-                        primaryError = ex;
                     }
                 }
             }
@@ -628,7 +694,10 @@ public sealed class PbapMapService
                 }
                 catch (Exception ex) when (!ct.IsCancellationRequested)
                 {
-                    primaryError ??= ex;
+                    if (primaryError == null || (primaryError is OperationCanceledException && ex is not OperationCanceledException))
+                    {
+                        primaryError = ex;
+                    }
                 }
             }
         }

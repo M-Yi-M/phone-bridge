@@ -158,7 +158,7 @@ export const SmsView: React.FC<SmsViewProps> = ({
   } | null>(null);
 
   const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const messagesEndRef = useRef<HTMLDivElement | null>(null);
+  const messagesListRef = useRef<HTMLDivElement | null>(null);
   const replyInputRef = useRef<HTMLTextAreaElement | null>(null);
   const newBodyInputRef = useRef<HTMLTextAreaElement | null>(null);
 
@@ -209,9 +209,13 @@ export const SmsView: React.FC<SmsViewProps> = ({
   // Auto-scroll to newest message when thread changes or new messages arrive
   const activeMessageCount = selectedThread?.messages.length ?? 0;
   useEffect(() => {
-    if (!composingNew && messagesEndRef.current) {
-      messagesEndRef.current.scrollIntoView({ behavior: 'smooth', block: 'end' });
-    }
+    if (composingNew) return;
+    const rafId = requestAnimationFrame(() => {
+      if (messagesListRef.current) {
+        messagesListRef.current.scrollTop = messagesListRef.current.scrollHeight;
+      }
+    });
+    return () => cancelAnimationFrame(rafId);
   }, [activeThreadId, activeMessageCount, composingNew]);
 
   // Handle incoming draftRecipient as a one-shot trigger (e.g. triggered from CallView "发短信")
@@ -572,7 +576,7 @@ export const SmsView: React.FC<SmsViewProps> = ({
       </div>
 
       {/* Right Pane: New Message Composer OR Thread Detail + Reply Composer */}
-      <div className="flex-1 flex flex-col min-w-0 bg-[#252221]">
+      <div className="flex-1 flex flex-col min-w-0 min-h-0 bg-[#252221]">
         {composingNew ? (
           <div className="flex-1 flex flex-col min-h-0">
             {/* New SMS Header */}
@@ -793,21 +797,21 @@ export const SmsView: React.FC<SmsViewProps> = ({
             )}
 
             {/* Message List */}
-            <div className="flex-1 overflow-y-auto p-5 space-y-3">
+            <div ref={messagesListRef} className="flex-1 min-h-0 overflow-y-auto p-5 flex flex-col gap-3.5">
               {selectedThread.messages.map((m) => {
                 const isOutgoing = m.direction === 'outgoing';
                 const isRetryingThis = retryingMsgId === m.id;
                 return (
                   <div
                     key={m.id}
-                    className={`flex flex-col ${isOutgoing ? 'items-end' : 'items-start'}`}
+                    className={`flex flex-col shrink-0 ${isOutgoing ? 'items-end' : 'items-start'}`}
                   >
                     <div className="max-w-[78%]">
                       <div
                         className={
                           isOutgoing
-                            ? 'rounded-2xl rounded-tr-sm bg-[#f08a6c]/20 border border-[#f08a6c]/35 px-4 py-3 text-sm text-[#fff5f2] leading-relaxed whitespace-pre-wrap break-words select-text'
-                            : 'rounded-2xl rounded-tl-sm bg-[#322d2b] border border-white/[0.06] px-4 py-3 text-sm text-[#f2eeec] leading-relaxed whitespace-pre-wrap break-words select-text'
+                            ? 'rounded-2xl rounded-tr-sm bg-[#f08a6c]/20 border border-[#663f35] px-4 py-3 text-[14px] leading-[24px] text-[#fff5f2] whitespace-pre-wrap break-words [overflow-wrap:anywhere] select-text'
+                            : 'rounded-2xl rounded-tl-sm bg-[#322d2b] border border-[#433d3a] px-4 py-3 text-[14px] leading-[24px] text-[#f2eeec] whitespace-pre-wrap break-words [overflow-wrap:anywhere] select-text'
                         }
                       >
                         {m.body}
@@ -886,7 +890,6 @@ export const SmsView: React.FC<SmsViewProps> = ({
                   </div>
                 );
               })}
-              <div ref={messagesEndRef} />
             </div>
 
             {/* Reply Composer */}

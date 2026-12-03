@@ -184,4 +184,4 @@ CI 默认零密钥即可通过；如需在同仓库 PR 中自动附加 Claude So
 
 - [x] 扩展 Android 双模式支持（经典蓝牙 PBAP/MAP/HFP + 局域网伴侣网关实时推送）
 - [x] 支持电脑端直接回复短信与发起拨号（HFP / MAP PushMessage）
-- [ ] Windows 安装包一键打包（Electron Builder + 内置自包含蓝牙服务）
+- [x] Windows 安装包一键打包（Electron Builder + 内置自包含蓝牙服务）

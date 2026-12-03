@@ -15,7 +15,8 @@
     "review": "node scripts/code-review-scan.mjs",
     "review:staged": "node scripts/code-review-scan.mjs --staged",
     "hooks:install": "node scripts/install-hooks.mjs",
-    "start": "electron ."
+    "start": "electron .",
+    "dist:win": "dotnet build bridge-ble\\PhoneBridge.Ble.csproj -c Release -o build-resources\\ble-bridge && npm run build && node scripts/make-ico.mjs && electron-builder --win portable dir"
   },
   "dependencies": {
     "lucide-react": "^0.511.0",
@@ -29,9 +30,41 @@
     "@types/react-dom": "^19.1.2",
     "@vitejs/plugin-react": "^4.4.1",
     "electron": "^35.2.1",
+    "electron-builder": "^26.18.0",
     "tailwindcss": "^4.1.4",
     "typescript": "^5.8.3",
     "vite": "^6.3.3",
     "vitest": "^3.1.2"
+  },
+  "build": {
+    "appId": "com.phonebridge.desktop",
+    "productName": "PhoneBridge",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "dist/**/*",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "build-resources/ble-bridge",
+        "to": "ble-bridge"
+      },
+      {
+        "from": "resources/icon.png",
+        "to": "icon.png"
+      }
+    ],
+    "win": {
+      "target": [
+        "portable",
+        "dir"
+      ],
+      "icon": "resources/icon.ico"
+    },
+    "portable": {
+      "artifactName": "${productName}-${version}-portable.exe"
+    }
   }
 }

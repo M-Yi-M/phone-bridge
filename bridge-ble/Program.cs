@@ -30,6 +30,28 @@ await using var bleService = new BleDeviceService();
 bleService.EnsureAncsAdvertisementStarted();
 var pbapMapService = new PbapMapService();
 using var hfpCallService = new HfpCallService();
+var bleCmdLock = new SemaphoreSlim(1, 1);
+
+void DispatchBleCommand(Func<Task> action)
+{
+    _ = Task.Run(async () =>
+    {
+        await bleCmdLock.WaitAsync();
+        try
+        {
+            await action();
+        }
+        catch (Exception ex)
+        {
+            JsonRpcWriter.EmitError($"命令执行异常: {ex.Message}");
+        }
+        finally
+        {
+            bleCmdLock.Release();
+        }
+    });
+}
+
 JsonRpcWriter.Emit(new { type = "ready", timestamp = DateTime.UtcNow.ToString("O") });
 
 string? line;
@@ -49,19 +71,20 @@ while ((line = await Console.In.ReadLineAsync()) != null)
                 JsonRpcWriter.Emit(new { type = "pong", timestamp = DateTime.UtcNow.ToString("O") });
                 break;
             case "list_devices":
-                await bleService.ListPairedDevicesAsync();
+                DispatchBleCommand(() => bleService.ListPairedDevicesAsync());
                 break;
             case "connect":
                 if (!string.IsNullOrWhiteSpace(cmd.DeviceId))
                 {
-                    await bleService.ConnectAsync(cmd.DeviceId);
+                    var deviceId = cmd.DeviceId;
+                    DispatchBleCommand(() => bleService.ConnectAsync(deviceId));
                 }
                 break;
             case "disconnect":
-                await bleService.DisconnectAsync();
+                DispatchBleCommand(() => bleService.DisconnectAsync());
                 break;
             case "refresh_battery":
-                await bleService.RefreshBatteryAsync();
+                DispatchBleCommand(() => bleService.RefreshBatteryAsync());
                 break;
             case "sync_history":
                 _ = Task.Run(() => pbapMapService.SyncAllAsync(bleService.ActiveDeviceName));
@@ -78,7 +101,9 @@ while ((line = await Console.In.ReadLineAsync()) != null)
             case "perform_action":
                 if (cmd.Uid.HasValue && !string.IsNullOrWhiteSpace(cmd.Action))
                 {
-                    await bleService.PerformNotificationActionAsync(cmd.Uid.Value, cmd.Action);
+                    var uid = cmd.Uid.Value;
+                    var action = cmd.Action;
+                    DispatchBleCommand(() => bleService.PerformNotificationActionAsync(uid, action));
                 }
                 break;
             case "send_sms":
