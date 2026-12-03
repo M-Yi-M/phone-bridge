@@ -2,6 +2,8 @@
 
 一个面向 **Windows 11** 的现代化暗黑 Fluent 风格无线手机连接桌面应用。现已支持 **iPhone（免装 App：BLE ANCS + 经典蓝牙 PBAP/MAP/HFP）** 与 **Android 双模式接入（免装 App 经典蓝牙 PBAP/MAP/HFP + 局域网伴侣网关实时推送通知/电量/短信/来电）**，支持电脑端实时接收与直接回复短信、拨号盘外呼与一键挂断。
 
+> **直接下载体验**：前往 [Releases (v0.1.0)](https://github.com/M-Yi-M/phone-bridge/releases/tag/v0.1.0) 下载绿色单文件便携版 `PhoneBridge-0.1.0-portable.exe`（Windows 11 x64，运行需已安装 [.NET 8 Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/8.0)）。
+
 ---
 
 ## 核心特性
@@ -9,8 +11,8 @@
 - **基础状态与双平台蓝牙/局域网连接**
   - 自动枚举 Windows 已配对的 iPhone 与 Android 蓝牙设备，自动识别设备平台并支持启动自动连接与后台重连
   - 实时读取手机电量（iPhone BLE Battery Service `0x180F`，Android 局域网伴侣网关实时上报）
-  - iPhone 内置 **BLE ANCS 服务征集广播（AD Type `0x15`）** 与 `GattSession.MaintainConnection`，息屏状态下自动唤醒维持连接
-  - Android 支持 **局域网伴侣网关（HTTP + 6 位安全配对码）**，手机浏览器或 Tasker/MacroDroid 即可推送实时通知、电量、短信与来电
+  - iPhone 内置 **BLE ANCS 服务征集广播（AD Type `0x15`）**、`GattSession.MaintainConnection` 及 **断线重连 / Windows 睡眠唤醒自动重建 ANCS 订阅**，息屏状态下也能自动唤醒并持续秒推
+  - Android 支持 **局域网伴侣网关（HTTP + 6 位动态配对码防爆破 + Token 鉴权）**，手机浏览器或 Tasker/MacroDroid 即可推送实时通知、电量、短信与来电
 - **手机通知中心（息屏秒推）**
   - 基于 Windows 11 原生 WinRT BLE **ANCS**（`EncryptionRequired`）实时同步微信、系统与应用通知
   - 点击左侧通知自动跳转并聚焦至右侧对应会话并清除通知
@@ -37,7 +39,8 @@ flowchart LR
         ANCS["BLE ANCS\n息屏秒推通知 / 来电 / 短信"]
         BAS["BLE Battery Service\n实时电量"]
         PBAP["Classic PBAP (0x112F)\n通讯录 / 历史通话"]
-        MAP["Classic MAP (0x1132)\n历史短信 / 增量拉取"]
+        MAP["Classic MAP (0x1132)\n短信历史同步 / PushMessage 回复"]
+        HFP["Classic HFP (0x111F)\n电脑拨号 / 挂断"]
     end
 
     subgraph Android["Android（蓝牙直连 + 局域网伴侣）"]
@@ -55,7 +58,8 @@ flowchart LR
     ANCS <--> BLE
     BAS --> BLE
     PBAP --> BLE
-    MAP --> BLE
+    MAP <--> BLE
+    HFP <--> BLE
     AND_BT <--> BLE
     AND_LAN <--> LAN
     BLE <-->|NDJSON stdio| Main
@@ -69,21 +73,30 @@ flowchart LR
 
 ```text
 phone-bridge/
+├── .github/workflows/
+│   └── code-review.yml          # GitHub Actions Push/PR 自动化代码审查与 .NET 自检
+├── .githooks/                   # 本地 pre-commit / pre-push 提交审查钩子
 ├── bridge-ble/                  # C# (.NET 8 WinRT) 蓝牙核心桥接服务
 │   ├── Protocol/
 │   │   ├── AncsParser.cs        # Apple ANCS 二进制通知与 TLV 分包解析器
 │   │   └── JsonRpcProtocol.cs   # NDJSON 跨进程通信协议
 │   ├── Services/
-│   │   ├── BleDeviceService.cs  # BLE 设备发现、ANCS 0x15 广播、加密订阅与电量
-│   │   ├── ObexClient.cs        # OBEX 1.2 over RFCOMM 客户端
-│   │   └── PbapMapService.cs    # PBAP 通讯录/通话 + MAP 历史/增量短信同步
+│   │   ├── BleDeviceService.cs  # BLE 发现、ANCS 0x15 广播、断线重订阅与电量
+│   │   ├── ObexClient.cs        # OBEX 1.2 over RFCOMM（GET / PUT 分片传输）
+│   │   ├── PbapMapService.cs    # PBAP 通讯录/通话 + MAP 历史/增量同步与 PushMessage 发短信
+│   │   └── HfpCallService.cs    # HFP Audio Gateway (0x111F) 拨号与挂断
 │   └── Program.cs
+├── scripts/
+│   ├── code-review-scan.mjs     # 零外部依赖静态代码规范与安全扫描器
+│   ├── install-hooks.mjs        # 一键启用本地 .githooks
+│   └── make-ico.mjs             # 从 icon.png 生成 Windows .ico 图标
 ├── src/
-│   ├── shared/                  # 跨进程共享类型、OTP 验证码提取与单元测试
+│   ├── shared/                  # 跨进程共享类型、OTP 验证码提取与 Vitest 单元测试
 │   ├── main/                    # Electron 主进程、LocalStore、AndroidLanBridge、模拟引擎
 │   └── renderer/                # React + TypeScript + Tailwind 暗黑 Fluent 桌面前端
 ├── resources/
-│   └── icon.png                 # 窗口与系统托盘图标
+│   ├── icon.png                 # 窗口与系统托盘图标
+│   └── icon.ico                 # Windows 可执行文件图标
 ├── package.json
 └── README.md
 ```
@@ -116,16 +129,30 @@ dotnet build bridge-ble/PhoneBridge.Ble.csproj -c Release -o resources/ble-bridg
 npm start
 ```
 
+### 打包 Windows `.exe`（便携版 + 免解压目录版）
+
+```powershell
+# 一键编译蓝牙核心 + Electron 主进程/前端，并打包至 release/ 目录
+npm run dist:win
+```
+
+打包完成后会在 `release/` 目录生成：
+- `release/PhoneBridge-0.1.0-portable.exe`：单文件绿色便携版，适合拷贝携带或发布到 GitHub Releases；
+- `release/win-unpacked/PhoneBridge.exe`：免解压目录版，本机日常使用或配置 Windows 开机自启时启动更快（约 1 秒弹出）。
+
 ### 运行测试与校验
 
 ```powershell
+# 静态规范与安全扫描
+npm run review
+
 # TypeScript 严格类型检查
 npm run typecheck
 
-# 运行 Vitest 单元测试（OTP 验证码防误提 + LocalStore 本地归档）
+# 运行 Vitest 单元测试（OTP 验证码防误提 + LocalStore + AndroidLanBridge + 扫描器）
 npm test
 
-# 运行 ANCS 二进制报文自测
+# 运行 ANCS / bMessage / HFP / 平台识别自测
 .\resources\ble-bridge\PhoneBridge.Ble.exe --self-test
 ```
 
@@ -180,8 +207,12 @@ CI 默认零密钥即可通过；如需在同仓库 PR 中自动附加 Claude So
 
 ---
 
-## 后续规划
+## 里程碑与后续规划
 
 - [x] 扩展 Android 双模式支持（经典蓝牙 PBAP/MAP/HFP + 局域网伴侣网关实时推送）
 - [x] 支持电脑端直接回复短信与发起拨号（HFP / MAP PushMessage）
-- [x] Windows 安装包一键打包（Electron Builder + 内置自包含蓝牙服务）
+- [x] Windows `.exe` 一键打包（Electron Builder 便携版 + 免解压目录版，内置蓝牙服务，运行需 .NET 8 Runtime）
+- [x] 提交 / PR 自动化代码审查工作流（本地 Git Hooks + GitHub Actions）
+- [ ] 应用设置页内置「开机自动启动 / 启动静默缩进托盘」开关
+- [ ] 蓝牙核心自包含（Self-Contained）打包，免除目标电脑预装 .NET 8 Runtime
+- [ ] 安全与架构加固（Electron 渲染沙盒、导航拦截、LocalStore 异步防抖写盘与蓝牙服务崩溃自愈）
