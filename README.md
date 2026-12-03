@@ -1,6 +1,6 @@
 # PhoneBridge — 无线手机连接（Windows 11 + iPhone 免装 App）
 
-一个面向 **Windows 11** 的现代化暗黑 Fluent 风格无线手机连接桌面应用。针对 **iPhone（零安装 App）** 深度打通 **蓝牙 BLE ANCS + 经典蓝牙 PBAP/MAP + 局域网 Wi-Fi AirPlay** 双无线通道，同时在架构层预留多平台设备适配接口以便后续扩展 Android。
+一个面向 **Windows 11** 的现代化暗黑 Fluent 风格无线手机连接桌面应用。当前版本聚焦 **iPhone（零安装 App）**，深度打通 **蓝牙 BLE ANCS + 经典蓝牙 PBAP/MAP + 局域网 Wi-Fi AirPlay** 双无线通道；共享类型层已预留 `platform: 'android'` 字段，Android 伴侣端、电脑端短信回复/拨号及安装包打包规划在文末路线图中。
 
 ---
 
@@ -13,7 +13,7 @@
 - **手机通知中心（息屏秒推）**
   - 基于 Windows 11 原生 WinRT BLE **ANCS**（`EncryptionRequired`）实时同步微信、系统与应用通知
   - 点击左侧通知自动跳转并聚焦至右侧对应会话并清除通知
-  - 支持电脑端单条/全部清除并同步回 iPhone
+  - 支持电脑端单条/全部清除并同步回 iPhone（「全部清除」会清空电脑端全部通知，并向 iPhone 同步清除最近 20 条以避免蓝牙指令拥堵）
 - **短信查看、历史同步与智能复制**
   - 通过蓝牙 **MAP（OBEX over RFCOMM）** 同步历史短信与增量新短信（按 `handle` 精确去重）
   - 按发件人自动聚合为本地持久化会话，支持全文检索、未读红点与 **4–8 位验证码精准提取一键复制**

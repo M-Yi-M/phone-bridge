@@ -305,7 +305,7 @@ export class LocalStore {
   addIncomingCall(uid: number, caller: string, subtitle?: string, timestamp?: string): CallRecord {
     const now = timestamp || new Date().toISOString();
     const record: CallRecord = {
-      id: `call-${uid}-${now}`,
+      id: `call-${uid}-${now}-${Math.random().toString(36).slice(2, 6)}`,
       uid,
       caller: caller || '未知来电',
       subtitle,
@@ -318,8 +318,14 @@ export class LocalStore {
     return record;
   }
 
-  updateCallStatus(uid: number, status: CallStatus): CallRecord | null {
-    const record = this.data.callHistory.find((c) => c.uid === uid);
+  updateCallStatus(uid: number, status: CallStatus, callId?: string): CallRecord | null {
+    // Prefer exact callId match; otherwise match an active (ringing/answered) call for this uid
+    // so reused ANCS uids after reconnect never mutate an already completed call record.
+    const record =
+      (callId ? this.data.callHistory.find((c) => c.id === callId) : undefined) ??
+      this.data.callHistory.find(
+        (c) => c.uid === uid && (c.status === 'ringing' || c.status === 'answered')
+      );
     if (!record) return null;
     record.status = status;
     if (status === 'declined' || status === 'missed' || status === 'ended') {

@@ -58,4 +58,30 @@ describe('LocalStore persistence & SMS aggregation', () => {
 
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
+
+  it('does not mutate historical call records when ANCS uid is reused', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'phonebridge-call-uid-'));
+    const storePath = path.join(tmpDir, 'data.json');
+    const store = new LocalStore(storePath);
+
+    const first = store.addIncomingCall(7, '张三', undefined, '2026-12-02T10:00:00.000Z');
+    store.updateCallStatus(7, 'missed', first.id);
+
+    // Extra call_ended for an already completed uid should not overwrite it
+    expect(store.updateCallStatus(7, 'ended')).toBeNull();
+    expect(store.getCallHistory().find((c) => c.id === first.id)?.status).toBe('missed');
+
+    // Reconnect reuses ANCS uid=7 for a brand-new caller
+    const second = store.addIncomingCall(7, '李四', undefined, '2026-12-02T11:00:00.000Z');
+    const answered = store.updateCallStatus(7, 'answered');
+    expect(answered?.id).toBe(second.id);
+    expect(store.getCallHistory().find((c) => c.id === first.id)?.status).toBe('missed');
+    expect(store.getCallHistory().find((c) => c.id === second.id)?.status).toBe('answered');
+
+    store.updateCallStatus(7, 'ended', second.id);
+    expect(store.getCallHistory().find((c) => c.id === first.id)?.status).toBe('missed');
+    expect(store.getCallHistory().find((c) => c.id === second.id)?.status).toBe('ended');
+
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
 });

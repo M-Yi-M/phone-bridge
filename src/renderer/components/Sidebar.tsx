@@ -158,11 +158,22 @@ export const Sidebar: React.FC<SidebarProps> = ({
         <button
           onClick={onClearAllNotifications}
           disabled={notifications.length === 0}
+          title={
+            notifications.length > 20
+              ? '清空电脑端全部通知（同时向 iPhone 同步清除最近 20 条，避免蓝牙指令拥堵）'
+              : '清空全部通知并同步至手机'
+          }
           className="text-xs text-[#a39a95] hover:text-[#f5f2f0] disabled:opacity-40 disabled:cursor-default transition-colors cursor-pointer"
         >
           全部清除
         </button>
       </div>
+
+      {notifications.length > 20 && (
+        <div className="mx-3 mb-2 px-2.5 py-1.5 rounded-lg bg-white/[0.03] border border-white/[0.05] text-[11px] text-[#8f8782] leading-snug">
+          提示：「全部清除」会清空电脑端全部通知，并向 iPhone 同步清除最近 20 条（避免蓝牙指令拥堵）。
+        </div>
+      )}
 
       {/* Notification List */}
       <div className="flex-1 overflow-y-auto px-3 pb-4 space-y-2">

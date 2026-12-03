@@ -24,6 +24,8 @@ public sealed class PbapMapService
 
     private readonly SemaphoreSlim _mapLock = new(1, 1);
     private readonly HashSet<string> _knownHandles = new(StringComparer.OrdinalIgnoreCase);
+    private string? _lastIncrementalErrorKey;
+    private int _suppressedIncrementalErrorCount;
 
     public void SeedKnownHandles(IEnumerable<string> handles)
     {
@@ -120,15 +122,24 @@ public sealed class PbapMapService
         }
         try
         {
-            JsonRpcWriter.EmitLog($"[MAP] 开始查找服务 (incremental={incremental})");
+            if (!incremental)
+                JsonRpcWriter.EmitLog($"[MAP] 开始查找服务 (incremental={incremental})");
             using var rfcomm = await FindRfcommServiceAsync(MapMasServiceUuid, preferredName);
             if (rfcomm == null)
             {
-                JsonRpcWriter.EmitLog("未发现 MAP 短信访问服务（iPhone 需在蓝牙详情中开启「共享系统通知」）。");
+                if (!incremental)
+                {
+                    JsonRpcWriter.EmitLog("未发现 MAP 短信访问服务（iPhone 需在蓝牙详情中开启「共享系统通知」）。");
+                }
+                else
+                {
+                    LogIncrementalErrorOnce("no_service", "后台增量检测未发现 MAP 短信访问服务（后续相同错误将静默直至恢复）。");
+                }
                 return;
             }
 
-            JsonRpcWriter.EmitLog($"[MAP] 正在连接 RFCOMM ({rfcomm.Device.Name})...");
+            if (!incremental)
+                JsonRpcWriter.EmitLog($"[MAP] 正在连接 RFCOMM ({rfcomm.Device.Name})...");
             using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(incremental ? 15 : 30));
             var socket = new StreamSocket();
             await socket.ConnectAsync(rfcomm.ConnectionHostName, rfcomm.ConnectionServiceName, SocketProtectionLevel.BluetoothEncryptionAllowNullAuthentication).AsTask(cts.Token);
@@ -136,8 +147,22 @@ public sealed class PbapMapService
             using var obex = new ObexClient(socket);
             if (!await obex.ConnectAsync(MapTargetUuid, cts.Token))
             {
-                JsonRpcWriter.EmitLog("MAP OBEX 握手被拒绝，请确认 iPhone 蓝牙已开启「共享系统通知」。");
+                if (!incremental)
+                {
+                    JsonRpcWriter.EmitLog("MAP OBEX 握手被拒绝，请确认 iPhone 蓝牙已开启「共享系统通知」。");
+                }
+                else
+                {
+                    LogIncrementalErrorOnce("obex_rejected", "后台增量检测 MAP OBEX 握手被拒绝（后续相同错误将静默直至恢复）。");
+                }
                 return;
+            }
+
+            if (_lastIncrementalErrorKey != null)
+            {
+                JsonRpcWriter.EmitLog($"MAP 通道已恢复连接（此前已静默 {_suppressedIncrementalErrorCount} 次重复断连重试）。");
+                _lastIncrementalErrorKey = null;
+                _suppressedIncrementalErrorCount = 0;
             }
 
             await obex.SetPathAsync("telecom", false, cts.Token);
@@ -153,7 +178,8 @@ public sealed class PbapMapService
             }
 
             var headers = ParseMapListingXml(Encoding.UTF8.GetString(listingBytes));
-            JsonRpcWriter.EmitLog($"MAP listing 返回 {headers.Count} 条，最新 1 条: {(headers.FirstOrDefault()?.TimestampIso ?? "none")} handle={headers.FirstOrDefault()?.Handle}");
+            if (!incremental)
+                JsonRpcWriter.EmitLog($"MAP listing 返回 {headers.Count} 条，最新 1 条: {(headers.FirstOrDefault()?.TimestampIso ?? "none")} handle={headers.FirstOrDefault()?.Handle}");
 
             // True incremental: filter out handles we already synced previously
             List<MapMsgHeader> toFetch;
@@ -167,7 +193,8 @@ public sealed class PbapMapService
 
             if (toFetch.Count == 0)
             {
-                JsonRpcWriter.EmitLog("MAP 增量检测：无新增 handle。");
+                if (!incremental)
+                    JsonRpcWriter.EmitLog("MAP 增量检测：无新增 handle。");
                 await obex.DisconnectAsync(cts.Token);
                 return;
             }
@@ -222,9 +249,17 @@ public sealed class PbapMapService
         }
         catch (Exception ex)
         {
-            JsonRpcWriter.EmitLog($"MAP 短信同步异常 (incremental={incremental}): 0x{ex.HResult:X8} {ex.GetType().Name}: {ex.Message} | {ex.StackTrace?.Split('\n').FirstOrDefault()?.Trim()}");
-            if (!incremental)
+            if (incremental)
             {
+                var errKey = $"0x{ex.HResult:X8}:{ex.GetType().Name}";
+                LogIncrementalErrorOnce(
+                    errKey,
+                    $"MAP 后台增量同步暂停: 0x{ex.HResult:X8} {ex.GetType().Name}: {ex.Message}（后续相同错误将静默直至恢复）"
+                );
+            }
+            else
+            {
+                JsonRpcWriter.EmitLog($"MAP 短信同步异常 (incremental=False): 0x{ex.HResult:X8} {ex.GetType().Name}: {ex.Message} | {ex.StackTrace?.Split('\n').FirstOrDefault()?.Trim()}");
                 string hint = ex.HResult == unchecked((int)0x8007277C)
                     ? "iPhone 经典蓝牙当前未连接（0x8007277C）。请在 iPhone「设置 → 蓝牙」中点击本机电脑重新连接（或开关一次手机蓝牙），再点同步。"
                     : $"同步历史短信失败 (0x{ex.HResult:X8})，请确认 iPhone 蓝牙已连接并开启「共享系统通知」。";
@@ -235,6 +270,18 @@ public sealed class PbapMapService
         {
             _mapLock.Release();
         }
+    }
+
+    private void LogIncrementalErrorOnce(string errorKey, string message)
+    {
+        if (string.Equals(_lastIncrementalErrorKey, errorKey, StringComparison.Ordinal))
+        {
+            _suppressedIncrementalErrorCount++;
+            return;
+        }
+        _lastIncrementalErrorKey = errorKey;
+        _suppressedIncrementalErrorCount = 0;
+        JsonRpcWriter.EmitLog(message);
     }
 
     public static async Task DiagnoseRfcommAsync()

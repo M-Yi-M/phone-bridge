@@ -415,8 +415,9 @@ function handleBridgeEvent(evt: BridgeEvent): void {
     }
     case 'call_ended': {
       if (typeof evt.uid === 'number') {
+        const targetCallId = activeCall?.uid === evt.uid ? activeCall.id : undefined;
         const nextStatus = activeCall?.status === 'ringing' ? 'missed' : 'ended';
-        store.updateCallStatus(evt.uid, nextStatus);
+        store.updateCallStatus(evt.uid, nextStatus, targetCallId);
         if (activeCall?.uid === evt.uid) {
           activeCall = null;
         }
@@ -513,14 +514,16 @@ function registerIpcHandlers(): void {
     if (!store.getSettings().mockMode) {
       bleBridge.send({ type: 'perform_action', uid, action });
     }
+    const targetCallId = activeCall?.uid === uid ? activeCall.id : undefined;
     const status = action === 'positive' ? 'answered' : 'declined';
-    const updated = store.updateCallStatus(uid, status);
+    const updated = store.updateCallStatus(uid, status, targetCallId);
     if (activeCall?.uid === uid) {
       activeCall = action === 'positive' ? updated : null;
-      if (action === 'positive') {
+      if (action === 'positive' && updated) {
+        const answeredId = updated.id;
         setTimeout(() => {
-          if (activeCall?.uid === uid) {
-            store.updateCallStatus(uid, 'ended');
+          if (activeCall?.id === answeredId) {
+            store.updateCallStatus(uid, 'ended', answeredId);
             activeCall = null;
             broadcastState();
           }
@@ -682,15 +685,20 @@ app.whenReady().then(async () => {
   await airplayManager.checkEnvironment();
   bleBridge.start();
 
-  // Incremental MAP SMS polling every 12s (independent of BLE sleep state) + BLE auto-reconnect every 24s
+  // Incremental MAP SMS polling: every 12s when connected; when disconnected, back off to 60s
+  // while attempting BLE auto-reconnect every 24s so we don't spam OBEX errors.
   let pollTick = 0;
   setInterval(() => {
     pollTick += 1;
-    if (store.getSettings().mockMode || syncingHistory) return;
-    if (activeDevice) {
+    if (store.getSettings().mockMode || syncingHistory || !activeDevice) return;
+    if (activeDevice.connected) {
       bleBridge.send({ type: 'sync_sms_quick' });
-      if (!activeDevice.connected && pollTick % 2 === 0) {
+    } else {
+      if (pollTick % 2 === 0) {
         bleBridge.send({ type: 'connect', deviceId: activeDevice.id });
+      }
+      if (pollTick % 5 === 0) {
+        bleBridge.send({ type: 'sync_sms_quick' });
       }
     }
   }, 12000);

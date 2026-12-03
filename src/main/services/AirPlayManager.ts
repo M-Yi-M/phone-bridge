@@ -186,8 +186,7 @@ export class AirPlayManager extends EventEmitter {
     const candidates = [
       path.join(this.projectRoot, 'resources', 'uxplay', 'uxplay-windows.exe'),
       path.join(this.projectRoot, 'resources', 'uxplay', 'uxplay.exe'),
-      'D:\\Antigravity\\download\\installers\\uxplay\\uxplay-windows.exe',
-      'D:\\Antigravity\\download\\installers\\uxplay\\uxplay.exe',
+      'C:\\Program Files\\UxPlay\\uxplay-windows.exe',
       'C:\\Program Files\\UxPlay\\uxplay.exe',
       'C:\\msys64\\mingw64\\bin\\uxplay.exe'
     ];
@@ -198,9 +197,11 @@ export class AirPlayManager extends EventEmitter {
     }
     const pathDirs = (process.env.PATH || '').split(path.delimiter);
     for (const dir of pathDirs) {
-      const full = path.join(dir, 'uxplay.exe');
-      if (fs.existsSync(full)) {
-        return full;
+      for (const bin of ['uxplay-windows.exe', 'uxplay.exe']) {
+        const full = path.join(dir, bin);
+        if (fs.existsSync(full)) {
+          return full;
+        }
       }
     }
     return null;
