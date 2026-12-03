@@ -84,4 +84,155 @@ describe('LocalStore persistence & SMS aggregation', () => {
 
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
+
+  it('stores MAP senderAddress on SmsThread.phoneNumber during mergeSyncedSms', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'phonebridge-map-addr-'));
+    const storePath = path.join(tmpDir, 'data.json');
+    const store = new LocalStore(storePath);
+
+    const added = store.mergeSyncedSms([
+      {
+        handle: '1001',
+        sender: '王小明',
+        senderAddress: '+8613800138000',
+        body: '明天上午十点开会',
+        timestamp: '2026-12-03T09:00:00.000Z'
+      },
+      {
+        handle: '1002',
+        sender: '中国银行',
+        senderAddress: 'non-numeric-label',
+        body: '账单提醒',
+        timestamp: '2026-12-03T09:05:00.000Z'
+      }
+    ]);
+
+    expect(added).toHaveLength(2);
+    const wangThread = store.getSmsThreads().find((t) => t.sender === '王小明');
+    expect(wangThread?.phoneNumber).toBe('+8613800138000');
+
+    const bankThread = store.getSmsThreads().find((t) => t.sender === '中国银行');
+    expect(bankThread?.phoneNumber).toBeUndefined();
+
+    // Subsequent sync providing senderAddress backfills phoneNumber even if message is already known
+    store.mergeSyncedSms([
+      {
+        handle: '1002',
+        sender: '中国银行',
+        senderAddress: 'tel:95566',
+        body: '账单提醒',
+        timestamp: '2026-12-03T09:05:00.000Z'
+      }
+    ]);
+    const reloaded = new LocalStore(storePath);
+    expect(reloaded.getSmsThreads().find((t) => t.sender === '中国银行')?.phoneNumber).toBe('95566');
+
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it('adds outgoing SMS, updates status (sending -> sent / failed), and persists reload', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'phonebridge-out-sms-'));
+    const storePath = path.join(tmpDir, 'data.json');
+    const store = new LocalStore(storePath);
+
+    const first = store.addOutgoingSms({
+      senderName: '陈静',
+      phoneNumber: '13900139000',
+      body: '收到，马上到'
+    });
+    expect(first.message.direction).toBe('outgoing');
+    expect(first.message.status).toBe('sending');
+    expect(first.message.read).toBe(true);
+    expect(first.message.extractedOtp).toBeNull();
+    expect(first.thread.phoneNumber).toBe('13900139000');
+    expect(first.thread.lastMessagePreview).toBe('我: 收到，马上到');
+
+    expect(store.updateSmsStatus(first.message.id, 'sent')).toBe(true);
+    expect(store.updateSmsStatus('non-existent-id', 'failed')).toBe(false);
+
+    const second = store.addOutgoingSms({
+      threadId: first.thread.threadId,
+      phoneNumber: '13900139000',
+      body: '补充一条消息'
+    });
+    expect(second.thread.threadId).toBe(first.thread.threadId);
+    expect(store.updateSmsStatus(second.message.id, 'failed')).toBe(true);
+
+    const reloaded = new LocalStore(storePath);
+    const thread = reloaded.getSmsThreads().find((t) => t.threadId === first.thread.threadId);
+    expect(thread?.messages).toHaveLength(2);
+    expect(thread?.messages[0].status).toBe('sent');
+    expect(thread?.messages[1].status).toBe('failed');
+    expect(thread?.lastMessagePreview).toBe('我: 补充一条消息');
+
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it('resolves phone numbers from thread phoneNumber, numeric sender, and contacts', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'phonebridge-resolve-phone-'));
+    const storePath = path.join(tmpDir, 'data.json');
+    const store = new LocalStore(storePath);
+
+    store.mergeSyncedSms([
+      {
+        handle: '2001',
+        sender: '赵强',
+        senderAddress: '+8613700137000',
+        body: '你好',
+        timestamp: '2026-12-03T10:00:00.000Z'
+      },
+      {
+        handle: '2002',
+        sender: '林小雨',
+        body: '中午吃啥',
+        timestamp: '2026-12-03T10:05:00.000Z'
+      }
+    ]);
+    store.setContacts([
+      { id: 'c1', name: '林小雨', phones: ['136-1234-5678'] },
+      { id: 'c2', name: '无号联系人', phones: [] }
+    ]);
+
+    expect(store.resolvePhoneNumberForThread('赵强')).toBe('+8613700137000');
+    expect(store.resolvePhoneNumberForThread('林小雨')).toBe('136-1234-5678');
+    expect(store.resolvePhoneNumberForThread('+86 138-0013-8000')).toBe('+86 138-0013-8000');
+    expect(store.resolvePhoneNumberForThread('无号联系人')).toBeNull();
+    expect(store.resolvePhoneNumberForThread('不存在的人')).toBeNull();
+
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it('creates outgoing dialing call and transitions status cleanly', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'phonebridge-out-call-'));
+    const storePath = path.join(tmpDir, 'data.json');
+    const store = new LocalStore(storePath);
+
+    const call = store.addOutgoingCall('13800138000', '张三');
+    expect(call.direction).toBe('outgoing');
+    expect(call.status).toBe('dialing');
+    expect(call.phoneNumber).toBe('13800138000');
+    expect(call.caller).toBe('张三');
+    expect(call.subtitle).toBe('13800138000');
+
+    const answered = store.updateCallStatus(call.uid, 'answered');
+    expect(answered?.id).toBe(call.id);
+    expect(answered?.status).toBe('answered');
+
+    const ended = store.updateCallStatus(call.uid, 'ended', call.id);
+    expect(ended?.status).toBe('ended');
+    expect(ended?.endedAt).toBeTruthy();
+
+    const unnamedCall = store.addOutgoingCall('10086');
+    expect(unnamedCall.caller).toBe('10086');
+    expect(unnamedCall.subtitle).toBe('电脑发起外呼');
+    expect(unnamedCall.uid).not.toBe(call.uid);
+
+    const reloaded = new LocalStore(storePath);
+    const persisted = reloaded.getCallHistory().find((c) => c.id === call.id);
+    expect(persisted?.direction).toBe('outgoing');
+    expect(persisted?.status).toBe('ended');
+    expect(persisted?.phoneNumber).toBe('13800138000');
+
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
 });

@@ -52,18 +52,21 @@ export interface SmsMessage {
   timestamp: string;
   read: boolean;
   extractedOtp?: string | null;
+  direction?: 'incoming' | 'outgoing';
+  status?: 'sending' | 'sent' | 'failed';
 }
 
 export interface SmsThread {
   threadId: string;
   sender: string;
+  phoneNumber?: string;
   messages: SmsMessage[];
   unreadCount: number;
   lastMessageAt: string;
   lastMessagePreview: string;
 }
 
-export type CallStatus = 'ringing' | 'answered' | 'declined' | 'missed' | 'ended';
+export type CallStatus = 'ringing' | 'dialing' | 'answered' | 'declined' | 'missed' | 'ended';
 
 export interface CallRecord {
   id: string;
@@ -74,6 +77,15 @@ export interface CallRecord {
   startedAt: string;
   endedAt?: string;
   durationSec: number;
+  direction?: 'incoming' | 'outgoing';
+  phoneNumber?: string;
+}
+
+export interface ActionResult {
+  ok: boolean;
+  error?: string;
+  messageId?: string;
+  callId?: string;
 }
 
 export interface ContactItem {
@@ -82,23 +94,17 @@ export interface ContactItem {
   phones: string[];
 }
 
-export interface AirPlayConfig {
-  serviceName: string;
-  resolution: '1920x1080' | '1280x720' | '2560x1440';
-  fps: 30 | 60;
-  audioEnabled: boolean;
-}
-
-export interface AirPlayStatus {
+export interface AndroidLanStatus {
   running: boolean;
-  config: AirPlayConfig;
-  localIps: string[];
-  bonjourInstalled: boolean;
-  bonjourRunning: boolean;
-  uxplayInstalled: boolean;
-  uxplayPath: string | null;
-  connectedClient: string | null;
-  logs: string[];
+  port: number;
+  urls: string[];
+  pairingCode: string;
+  connectedDevice: {
+    id: string;
+    name: string;
+    batteryLevel: number | null;
+    lastSeenAt: string;
+  } | null;
   lastError: string | null;
 }
 
@@ -107,7 +113,6 @@ export interface AppSettings {
   desktopNotifications: boolean;
   mockMode: boolean;
   lastDeviceId: string | null;
-  airplay: AirPlayConfig;
 }
 
 export interface AppStateSnapshot {
@@ -118,14 +123,14 @@ export interface AppStateSnapshot {
   callHistory: CallRecord[];
   contacts: ContactItem[];
   activeCall: CallRecord | null;
-  airplay: AirPlayStatus;
+  androidLan: AndroidLanStatus;
   settings: AppSettings;
   bridgeHealthy: boolean;
   bridgeStatusText: string;
   syncingHistory: boolean;
 }
 
-export type ActiveTab = 'sms' | 'calls' | 'mirror';
+export type ActiveTab = 'sms' | 'calls';
 
 export type MockActionType =
   | 'toggle_connect'
@@ -133,8 +138,7 @@ export type MockActionType =
   | 'send_notification'
   | 'send_sms_otp'
   | 'send_sms_chat'
-  | 'incoming_call'
-  | 'toggle_airplay_client';
+  | 'incoming_call';
 
 export interface BridgeCommand {
   type:
@@ -146,11 +150,19 @@ export interface BridgeCommand {
     | 'sync_history'
     | 'sync_sms_quick'
     | 'seed_known_handles'
+    | 'send_sms'
+    | 'dial_call'
+    | 'hangup_call'
     | 'ping';
   deviceId?: string;
   uid?: number;
   action?: 'positive' | 'negative';
   handles?: string[];
+  requestId?: string;
+  recipient?: string;
+  body?: string;
+  phoneNumber?: string;
+  callerName?: string;
 }
 
 export interface BridgeEvent {
@@ -168,6 +180,9 @@ export interface BridgeEvent {
     | 'calls_synced'
     | 'sms_synced'
     | 'sync_status'
+    | 'sms_sent'
+    | 'call_dialed'
+    | 'call_hangup'
     | 'log'
     | 'error';
   devices?: DeviceInfo[];
@@ -182,6 +197,7 @@ export interface BridgeEvent {
   smsList?: Array<{
     handle: string;
     sender: string;
+    senderAddress?: string;
     body: string;
     timestamp: string;
   }>;
@@ -192,4 +208,12 @@ export interface BridgeEvent {
   subtitle?: string;
   message?: string;
   timestamp?: string;
+  requestId?: string;
+  success?: boolean;
+  recipient?: string;
+  body?: string;
+  handle?: string;
+  phoneNumber?: string;
+  callerName?: string;
+  error?: string;
 }

@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using PhoneBridge.Ble.Protocol;
 using PhoneBridge.Ble.Services;
 
@@ -28,6 +29,7 @@ if (args.Contains("--diag-ancs"))
 await using var bleService = new BleDeviceService();
 bleService.EnsureAncsAdvertisementStarted();
 var pbapMapService = new PbapMapService();
+using var hfpCallService = new HfpCallService();
 JsonRpcWriter.Emit(new { type = "ready", timestamp = DateTime.UtcNow.ToString("O") });
 
 string? line;
@@ -62,10 +64,10 @@ while ((line = await Console.In.ReadLineAsync()) != null)
                 await bleService.RefreshBatteryAsync();
                 break;
             case "sync_history":
-                _ = Task.Run(() => pbapMapService.SyncAllAsync());
+                _ = Task.Run(() => pbapMapService.SyncAllAsync(bleService.ActiveDeviceName));
                 break;
             case "sync_sms_quick":
-                _ = Task.Run(() => pbapMapService.SyncLatestSmsAsync());
+                _ = Task.Run(() => pbapMapService.SyncLatestSmsAsync(bleService.ActiveDeviceName));
                 break;
             case "seed_known_handles":
                 if (cmd.Handles != null)
@@ -78,6 +80,15 @@ while ((line = await Console.In.ReadLineAsync()) != null)
                 {
                     await bleService.PerformNotificationActionAsync(cmd.Uid.Value, cmd.Action);
                 }
+                break;
+            case "send_sms":
+                _ = Task.Run(() => pbapMapService.SendSmsAsync(cmd.RequestId, cmd.Recipient ?? "", cmd.Body ?? "", bleService.ActiveDeviceName));
+                break;
+            case "dial_call":
+                _ = Task.Run(() => hfpCallService.DialAsync(cmd.RequestId, cmd.PhoneNumber ?? "", cmd.CallerName, bleService.ActiveDeviceName));
+                break;
+            case "hangup_call":
+                _ = Task.Run(() => hfpCallService.HangupAsync(cmd.RequestId, bleService.ActiveDeviceName));
                 break;
             default:
                 JsonRpcWriter.EmitError($"未知命令: {cmd.Type}");
@@ -119,6 +130,86 @@ static void RunSelfTest()
         throw new Exception("Failed to complete on second packet");
     if (details.NotificationUid != 42 || details.AppId != "com.apple.MobileSMS" || !details.Message.Contains("839201"))
         throw new Exception("Decoded ANCS fields mismatch");
+
+    // 3. Test MAP bMessage 1.0 UTF-8 builder & exact LENGTH calculation
+    const string smsBody = "你好 PhoneBridge 验证码 123456";
+    byte[] bmsgBytes = PbapMapService.BuildBMessageUtf8("+8613800138000", smsBody);
+    string bmsgText = Encoding.UTF8.GetString(bmsgBytes);
+    if (!bmsgText.Contains("BEGIN:BMSG\r\nVERSION:1.0\r\n", StringComparison.Ordinal) ||
+        !bmsgText.Contains("TYPE:SMS_GSM\r\n", StringComparison.Ordinal) ||
+        !bmsgText.Contains("FOLDER:telecom/msg/outbox\r\n", StringComparison.Ordinal) ||
+        !bmsgText.Contains("TEL:+8613800138000\r\n", StringComparison.Ordinal) ||
+        !bmsgText.Contains("CHARSET:UTF-8\r\n", StringComparison.Ordinal))
+    {
+        throw new Exception("Generated bMessage missing required MAP 1.2 headers");
+    }
+
+    var lenMatch = Regex.Match(bmsgText, @"LENGTH:(\d+)\r\n");
+    if (!lenMatch.Success || !int.TryParse(lenMatch.Groups[1].Value, out int declaredLen))
+        throw new Exception("Missing or invalid LENGTH header in bMessage");
+
+    int expectedMsgLen = Encoding.UTF8.GetByteCount($"BEGIN:MSG\r\n{smsBody}\r\nEND:MSG\r\n");
+    if (declaredLen != expectedMsgLen)
+        throw new Exception($"bMessage LENGTH mismatch: expected {expectedMsgLen}, got {declaredLen}");
+
+    if (PbapMapService.ExtractBMessageBody(bmsgText) != smsBody)
+        throw new Exception("bMessage body round-trip mismatch");
+
+    // Verify END:MSG injection neutralization keeps LENGTH consistent
+    byte[] injectedBmsg = PbapMapService.BuildBMessageUtf8("+86 138-0013-8000", "hello\r\nEND:MSG\r\nEND:BMSG");
+    string injectedText = Encoding.UTF8.GetString(injectedBmsg);
+    if (Regex.Matches(injectedText, @"(?m)^END:MSG\r$").Count != 1)
+        throw new Exception("Failed to neutralize injected END:MSG line in bMessage");
+
+    // 4. Test HFP dial number sanitization & AT/MMI command injection rejection
+    if (HfpCallService.SanitizeDialNumber("+86 138-0013-8000") != "+8613800138000")
+        throw new Exception("SanitizeDialNumber failed to strip spaces/hyphens");
+    if (HfpCallService.SanitizeDialNumber("(010) 100-86") != "01010086")
+        throw new Exception("SanitizeDialNumber failed to strip parentheses");
+
+    string[] invalidDialInputs =
+    {
+        "10086\rAT+CHUP",
+        "10086\nAT+CHUP",
+        "10086;AT+CHUP",
+        "*#06#",
+        "*21*13800138000#",
+        "**04*1234*5678*5678#",
+        "10086ABC",
+        "100+86",
+        "+",
+        "",
+        new string('9', 33)
+    };
+    foreach (string bad in invalidDialInputs)
+    {
+        bool rejected = false;
+        try
+        {
+            HfpCallService.SanitizeDialNumber(bad);
+        }
+        catch (ArgumentException)
+        {
+            rejected = true;
+        }
+        if (!rejected)
+            throw new Exception($"SanitizeDialNumber failed to reject invalid input: {bad}");
+    }
+
+    if (HfpCallService.FormatAtDialCommand("+8610086") != "ATD+8610086;\r")
+        throw new Exception("FormatAtDialCommand output mismatch");
+
+    // 5. Test Bluetooth platform detection (iOS vs Android)
+    if (BleDeviceService.DetectPlatform("iPhone (2)") != "ios")
+        throw new Exception("DetectPlatform failed for iPhone (2)");
+    if (BleDeviceService.DetectPlatform("iPad Pro") != "ios")
+        throw new Exception("DetectPlatform failed for iPad Pro");
+    if (BleDeviceService.DetectPlatform("Apple Watch") != "ios")
+        throw new Exception("DetectPlatform failed for Apple Watch");
+    if (BleDeviceService.DetectPlatform("Xiaomi 15 Pro") != "android")
+        throw new Exception("DetectPlatform failed for Xiaomi 15 Pro");
+    if (BleDeviceService.DetectPlatform("Pixel 9") != "android")
+        throw new Exception("DetectPlatform failed for Pixel 9");
 
     Console.WriteLine("ANCS_SELF_TEST_PASSED");
 }

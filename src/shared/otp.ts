@@ -46,7 +46,14 @@ const APP_DISPLAY_NAMES: Record<string, string> = {
   'com.dianping.dpscope': '大众点评',
   'com.atebits.Tweetie2': 'X',
   'ph.telegra.Telegraph': 'Telegram',
-  'net.whatsapp.WhatsApp': 'WhatsApp'
+  'net.whatsapp.WhatsApp': 'WhatsApp',
+  'com.android.mms': '信息',
+  'com.google.android.apps.messaging': '信息',
+  'com.tencent.mm': '微信',
+  'com.tencent.mobileqq': 'QQ',
+  'com.eg.android.AlipayGphone': '支付宝',
+  'com.alibaba.android.rimet': '钉钉',
+  'com.ss.android.lark': '飞书'
 };
 
 export function resolveAppDisplayName(appId: string, fallbackName?: string): string {
@@ -66,6 +73,8 @@ export function isSmsNotification(appId: string, appName?: string): boolean {
   const lowerName = (appName || '').toLowerCase();
   return (
     lowerId === 'com.apple.mobilesms' ||
+    lowerId === 'com.android.mms' ||
+    lowerId === 'com.google.android.apps.messaging' ||
     lowerId.includes('mobilesms') ||
     lowerName === 'messages' ||
     lowerName === '信息' ||

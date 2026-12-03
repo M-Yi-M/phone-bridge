@@ -1,0 +1,11 @@
+#!/usr/bin/env sh
+set -eu
+
+echo "[pre-push] Running full automated code review scan..."
+node scripts/code-review-scan.mjs
+
+echo "[pre-push] Running TypeScript typecheck..."
+npm run typecheck
+
+echo "[pre-push] Running unit tests..."
+npm test

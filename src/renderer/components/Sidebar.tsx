@@ -72,17 +72,46 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 >
                   {devices.map((d) => (
                     <option key={d.id} value={d.id} className="bg-[#262221] text-[#f5f2f0]">
-                      {d.name}
+                      {d.name} ({d.transport === 'lan-wifi' ? 'Wi-Fi' : d.platform === 'android' ? 'Android' : 'iOS'})
                     </option>
                   ))}
                 </select>
               ) : (
                 <div className="text-sm font-semibold text-[#f5f2f0] truncate">
-                  {activeDevice?.name ?? '未发现已配对 iPhone'}
+                  {activeDevice?.name ?? '未发现已配对手机'}
                 </div>
               )}
-              <div className="text-[11px] text-[#a39a95] flex items-center gap-1.5">
-                <span>{mockMode ? '模拟模式' : activeDevice?.ancsReady ? 'ANCS 已就绪' : 'BLE 蓝牙'}</span>
+              <div className="text-[11px] text-[#a39a95] flex items-center gap-1.5 mt-0.5">
+                {activeDevice && (
+                  <span
+                    className={`px-1.5 py-0.2 rounded text-[10px] font-semibold ${
+                      activeDevice.transport === 'lan-wifi'
+                        ? 'bg-emerald-500/20 text-emerald-300'
+                        : activeDevice.platform === 'android'
+                          ? 'bg-sky-500/20 text-sky-300'
+                          : 'bg-[#f08a6c]/20 text-[#f9b59f]'
+                    }`}
+                  >
+                    {activeDevice.transport === 'lan-wifi'
+                      ? 'Wi-Fi'
+                      : activeDevice.platform === 'android'
+                        ? 'Android'
+                        : activeDevice.platform === 'mock'
+                          ? 'Mock'
+                          : 'iOS'}
+                  </span>
+                )}
+                <span className="truncate">
+                  {mockMode
+                    ? '模拟模式'
+                    : activeDevice?.transport === 'lan-wifi'
+                      ? '局域网伴侣'
+                      : activeDevice?.ancsReady
+                        ? 'ANCS 已就绪'
+                        : activeDevice?.platform === 'android'
+                          ? '经典蓝牙'
+                          : 'BLE 蓝牙'}
+                </span>
               </div>
             </div>
           </div>
@@ -182,7 +211,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             <Bell className="w-7 h-7 text-[#5e5652] mb-2.5" />
             <p className="text-sm text-[#a39a95]">没有新通知</p>
             <p className="text-xs text-[#6f6763] mt-1">
-              连接 iPhone 后，微信、系统与短信提醒会实时同步到这里
+              连接手机后，微信、系统与短信提醒会实时同步到这里
             </p>
           </div>
         ) : (
@@ -199,7 +228,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                   onDismissNotification(n.uid);
                 }}
                 className="absolute top-2.5 right-2.5 p-1 rounded-md opacity-0 group-hover:opacity-100 hover:bg-white/10 text-[#a39a95] hover:text-white transition-all cursor-pointer"
-                title="清除通知（同步回 iPhone）"
+                title="清除通知（同步回手机）"
               >
                 <X className="w-3.5 h-3.5" />
               </button>

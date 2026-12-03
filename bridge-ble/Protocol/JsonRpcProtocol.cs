@@ -19,6 +19,21 @@ public sealed class BridgeCommand
 
     [JsonPropertyName("handles")]
     public List<string>? Handles { get; set; }
+
+    [JsonPropertyName("requestId")]
+    public string? RequestId { get; set; }
+
+    [JsonPropertyName("recipient")]
+    public string? Recipient { get; set; }
+
+    [JsonPropertyName("body")]
+    public string? Body { get; set; }
+
+    [JsonPropertyName("phoneNumber")]
+    public string? PhoneNumber { get; set; }
+
+    [JsonPropertyName("callerName")]
+    public string? CallerName { get; set; }
 }
 
 public sealed class WireDeviceInfo

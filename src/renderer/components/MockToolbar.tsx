@@ -2,7 +2,6 @@ import React from 'react';
 import {
   BatteryCharging,
   Bell,
-  Cast,
   FlaskConical,
   MessageSquare,
   PhoneIncoming,
@@ -22,8 +21,7 @@ export const MockToolbar: React.FC<MockToolbarProps> = ({ onTrigger }) => {
     { action: 'send_notification', label: '发通知', icon: <Bell className="w-3 h-3" /> },
     { action: 'send_sms_otp', label: '验证码短信', icon: <Sparkles className="w-3 h-3" /> },
     { action: 'send_sms_chat', label: '普通短信', icon: <MessageSquare className="w-3 h-3" /> },
-    { action: 'incoming_call', label: '模拟来电', icon: <PhoneIncoming className="w-3 h-3" /> },
-    { action: 'toggle_airplay_client', label: '模拟投屏', icon: <Cast className="w-3 h-3" /> }
+    { action: 'incoming_call', label: '模拟来电', icon: <PhoneIncoming className="w-3 h-3" /> }
   ];
 
   return (

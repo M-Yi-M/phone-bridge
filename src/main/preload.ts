@@ -1,6 +1,7 @@
 import { contextBridge, ipcRenderer } from 'electron';
 import {
-  AirPlayConfig,
+  ActionResult,
+  AndroidLanStatus,
   AppSettings,
   AppStateSnapshot,
   MockActionType
@@ -17,11 +18,18 @@ export interface PhoneBridgeApi {
   dismissNotification: (uid: number) => Promise<void>;
   clearAllNotifications: () => Promise<void>;
   markThreadRead: (threadId: string) => Promise<void>;
+  sendSms: (payload: {
+    recipient: string;
+    body: string;
+    threadId?: string;
+    senderName?: string;
+  }) => Promise<ActionResult>;
+  dialCall: (payload: { phoneNumber: string; callerName?: string }) => Promise<ActionResult>;
+  hangupCall: () => Promise<ActionResult>;
   respondCall: (uid: number, action: 'positive' | 'negative') => Promise<void>;
-  startAirPlay: () => Promise<void>;
-  stopAirPlay: () => Promise<void>;
-  checkAirPlayEnv: () => Promise<void>;
-  updateAirPlayConfig: (config: AirPlayConfig) => Promise<void>;
+  startAndroidLan: () => Promise<AndroidLanStatus>;
+  stopAndroidLan: () => Promise<AndroidLanStatus>;
+  regenerateAndroidCode: () => Promise<AndroidLanStatus>;
   updateSettings: (patch: Partial<AppSettings>) => Promise<void>;
   clearAllHistory: () => Promise<void>;
   triggerMockAction: (action: MockActionType) => Promise<void>;
@@ -48,11 +56,13 @@ const api: PhoneBridgeApi = {
   dismissNotification: (uid) => ipcRenderer.invoke('pb:dismiss-notification', uid),
   clearAllNotifications: () => ipcRenderer.invoke('pb:clear-all-notifications'),
   markThreadRead: (threadId) => ipcRenderer.invoke('pb:mark-thread-read', threadId),
+  sendSms: (payload) => ipcRenderer.invoke('pb:send-sms', payload),
+  dialCall: (payload) => ipcRenderer.invoke('pb:dial-call', payload),
+  hangupCall: () => ipcRenderer.invoke('pb:hangup-call'),
   respondCall: (uid, action) => ipcRenderer.invoke('pb:respond-call', uid, action),
-  startAirPlay: () => ipcRenderer.invoke('pb:start-airplay'),
-  stopAirPlay: () => ipcRenderer.invoke('pb:stop-airplay'),
-  checkAirPlayEnv: () => ipcRenderer.invoke('pb:check-airplay-env'),
-  updateAirPlayConfig: (config) => ipcRenderer.invoke('pb:update-airplay-config', config),
+  startAndroidLan: () => ipcRenderer.invoke('pb:start-android-lan'),
+  stopAndroidLan: () => ipcRenderer.invoke('pb:stop-android-lan'),
+  regenerateAndroidCode: () => ipcRenderer.invoke('pb:regenerate-android-code'),
   updateSettings: (patch) => ipcRenderer.invoke('pb:update-settings', patch),
   clearAllHistory: () => ipcRenderer.invoke('pb:clear-all-history'),
   triggerMockAction: (action) => ipcRenderer.invoke('pb:trigger-mock', action),

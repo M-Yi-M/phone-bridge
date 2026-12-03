@@ -1,31 +1,87 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
   AlertCircle,
   ArrowDownToLine,
-  Cast,
   FlaskConical,
   MessageSquare,
   Phone,
   Settings,
   Smartphone,
+  Wifi,
   X
 } from 'lucide-react';
-import { ActiveTab, AppStateSnapshot, PhoneNotification } from '../shared/types';
+import { ActionResult, ActiveTab, AppStateSnapshot, PhoneNotification } from '../shared/types';
 import { isSmsNotification } from '../shared/otp';
 import { Sidebar } from './components/Sidebar';
-import { SmsView } from './components/SmsView';
+import { DraftSmsRecipient, SmsView } from './components/SmsView';
 import { CallView } from './components/CallView';
-import { MirrorView } from './components/MirrorView';
 import { IncomingCallOverlay } from './components/IncomingCallOverlay';
 import { SettingsModal } from './components/SettingsModal';
 import { MockToolbar } from './components/MockToolbar';
+import { AndroidConnectModal } from './components/AndroidConnectModal';
+
+function normalizePhoneTail(raw: string | undefined): string {
+  if (!raw) return '';
+  const digits = raw.replace(/\D/g, '');
+  return digits.length > 11 ? digits.slice(-11) : digits;
+}
 
 export const App: React.FC = () => {
   const [state, setState] = useState<AppStateSnapshot | null>(null);
   const [activeTab, setActiveTab] = useState<ActiveTab>('sms');
   const [selectedSmsThreadId, setSelectedSmsThreadId] = useState<string | null>(null);
+  const [draftSmsRecipient, setDraftSmsRecipient] = useState<DraftSmsRecipient | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [androidModalOpen, setAndroidModalOpen] = useState(false);
   const [bannerDismissed, setBannerDismissed] = useState(false);
+
+  const handleClearDraftRecipient = useCallback(() => {
+    setDraftSmsRecipient(null);
+  }, []);
+
+  const handleSendSms = useCallback(
+    (payload: {
+      recipient: string;
+      body: string;
+      threadId?: string;
+      senderName?: string;
+    }): Promise<ActionResult> => window.phoneBridge.sendSms(payload),
+    []
+  );
+
+  const handleDialCall = useCallback(
+    (phoneNumber: string, callerName?: string): Promise<ActionResult> =>
+      window.phoneBridge.dialCall({ phoneNumber, callerName }),
+    []
+  );
+
+  const handleHangupCall = useCallback(
+    (): Promise<ActionResult> => window.phoneBridge.hangupCall(),
+    []
+  );
+
+  const handleStartSmsTo = useCallback(
+    (phoneNumber: string, name?: string) => {
+      const targetTail = normalizePhoneTail(phoneNumber);
+      const targetName = (name ?? '').trim().toLowerCase();
+      const matchedThread = state?.smsThreads.find((t) => {
+        if (targetTail && normalizePhoneTail(t.phoneNumber) === targetTail) return true;
+        if (targetTail && normalizePhoneTail(t.sender) === targetTail) return true;
+        if (targetName && t.sender.trim().toLowerCase() === targetName) return true;
+        return false;
+      });
+
+      setActiveTab('sms');
+      if (matchedThread) {
+        setSelectedSmsThreadId(matchedThread.threadId);
+        setDraftSmsRecipient(null);
+        void window.phoneBridge.markThreadRead(matchedThread.threadId);
+      } else {
+        setDraftSmsRecipient({ phoneNumber, name });
+      }
+    },
+    [state]
+  );
 
   const handleOpenNotification = (n: PhoneNotification) => {
     void window.phoneBridge.dismissNotification(n.uid);
@@ -46,6 +102,7 @@ export const App: React.FC = () => {
     if (matchedThread || (isSmsNotification(n.appId, n.appName) && rawTitle)) {
       const targetId = matchedThread ? matchedThread.threadId : rawTitle;
       setActiveTab('sms');
+      setDraftSmsRecipient(null);
       setSelectedSmsThreadId(targetId);
       void window.phoneBridge.markThreadRead(targetId);
     }
@@ -81,6 +138,27 @@ export const App: React.FC = () => {
         </div>
 
         <div className="flex items-center gap-2 titlebar-no-drag">
+          <button
+            onClick={() => setAndroidModalOpen(true)}
+            className={`px-2.5 py-1 rounded-md text-[11px] font-medium flex items-center gap-1.5 transition-colors cursor-pointer ${
+              state.androidLan.connectedDevice
+                ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/35'
+                : state.androidLan.running
+                  ? 'bg-[#f08a6c]/20 text-[#f9b59f] border border-[#f08a6c]/35'
+                  : 'bg-white/[0.05] text-[#a89f9a] hover:text-white'
+            }`}
+            title="Android 局域网伴侣连接与配对码"
+          >
+            <Wifi className="w-3 h-3" />
+            <span>Android 局域网</span>
+            {(state.androidLan.connectedDevice || state.androidLan.running) && (
+              <span
+                className={`w-1.5 h-1.5 rounded-full ${
+                  state.androidLan.connectedDevice ? 'bg-emerald-400' : 'bg-[#f08a6c]'
+                }`}
+              />
+            )}
+          </button>
           <button
             onClick={() => void window.phoneBridge.minimizeToTray()}
             className="px-2.5 py-1 rounded-md text-[11px] font-medium flex items-center gap-1 bg-white/[0.05] text-[#a89f9a] hover:text-white transition-colors cursor-pointer"
@@ -139,13 +217,13 @@ export const App: React.FC = () => {
                     id: 'calls' as const,
                     label: '呼叫',
                     icon: Phone,
-                    badge: state.activeCall?.status === 'ringing' ? 1 : 0
-                  },
-                  {
-                    id: 'mirror' as const,
-                    label: '无线投屏',
-                    icon: Cast,
-                    badge: state.airplay.running ? 1 : 0
+                    badge:
+                      state.activeCall &&
+                      (state.activeCall.status === 'ringing' ||
+                        state.activeCall.status === 'dialing' ||
+                        state.activeCall.status === 'answered')
+                        ? 1
+                        : 0
                   }
                 ] as const
               ).map((tab) => {
@@ -162,14 +240,8 @@ export const App: React.FC = () => {
                     <Icon className="w-4 h-4" />
                     <span>{tab.label}</span>
                     {tab.badge > 0 && (
-                      <span
-                        className={`min-w-[16px] h-4 px-1 rounded-full text-[10px] font-bold flex items-center justify-center ${
-                          tab.id === 'mirror'
-                            ? 'bg-emerald-500/25 text-emerald-300'
-                            : 'bg-[#f08a6c] text-[#1b1817]'
-                        }`}
-                      >
-                        {tab.id === 'mirror' ? 'ON' : tab.badge}
+                      <span className="min-w-[16px] h-4 px-1 rounded-full text-[10px] font-bold flex items-center justify-center bg-[#f08a6c] text-[#1b1817]">
+                        {tab.badge}
                       </span>
                     )}
                     {active && (
@@ -207,7 +279,7 @@ export const App: React.FC = () => {
                   </div>
                   <div className="text-[#e3d2ab]">
                     {state.activeDevice?.errorHint ||
-                      '请确保已在移动设备和电脑上打开蓝牙，并在 iPhone 蓝牙详情中开启「共享系统通知」。你也可以点击右上角「模拟调试」立即体验全套功能。'}
+                      '请确保已在移动设备和电脑上打开蓝牙（iPhone 需开启「共享系统通知」），或点击右上角「Android 局域网」连接。你也可以点击「模拟调试」立即体验全套功能。'}
                   </div>
                 </div>
               </div>
@@ -233,8 +305,11 @@ export const App: React.FC = () => {
             <SmsView
               activeDevice={state.activeDevice}
               threads={state.smsThreads}
+              contacts={state.contacts}
               selectedThreadId={selectedSmsThreadId}
               syncingHistory={state.syncingHistory}
+              draftRecipient={draftSmsRecipient}
+              onClearDraftRecipient={handleClearDraftRecipient}
               onSelectThread={setSelectedSmsThreadId}
               onMarkThreadRead={(id) => void window.phoneBridge.markThreadRead(id)}
               onCopyText={(text) => void window.phoneBridge.copyToClipboard(text)}
@@ -245,6 +320,8 @@ export const App: React.FC = () => {
                 }
               }}
               onSyncHistory={() => void window.phoneBridge.syncHistory()}
+              onSendSms={handleSendSms}
+              onDialCall={handleDialCall}
             />
           )}
 
@@ -255,20 +332,11 @@ export const App: React.FC = () => {
               activeCall={state.activeCall}
               syncingHistory={state.syncingHistory}
               onRespondCall={(uid, action) => void window.phoneBridge.respondCall(uid, action)}
+              onDialCall={handleDialCall}
+              onHangupCall={handleHangupCall}
+              onStartSmsTo={handleStartSmsTo}
               onSyncHistory={() => void window.phoneBridge.syncHistory()}
               onCopyText={(text) => void window.phoneBridge.copyToClipboard(text)}
-            />
-          )}
-
-          {activeTab === 'mirror' && (
-            <MirrorView
-              airplay={state.airplay}
-              mockMode={state.settings.mockMode}
-              onStart={() => void window.phoneBridge.startAirPlay()}
-              onStop={() => void window.phoneBridge.stopAirPlay()}
-              onCheckEnv={() => void window.phoneBridge.checkAirPlayEnv()}
-              onUpdateConfig={(cfg) => void window.phoneBridge.updateAirPlayConfig(cfg)}
-              onOpenExternal={(url) => void window.phoneBridge.openExternalUrl(url)}
             />
           )}
         </main>
@@ -290,6 +358,17 @@ export const App: React.FC = () => {
         onClose={() => setSettingsOpen(false)}
         onUpdateSettings={(patch) => void window.phoneBridge.updateSettings(patch)}
         onClearHistory={() => void window.phoneBridge.clearAllHistory()}
+      />
+
+      {/* Android LAN Companion Modal */}
+      <AndroidConnectModal
+        open={androidModalOpen}
+        androidLan={state.androidLan}
+        onClose={() => setAndroidModalOpen(false)}
+        onStart={() => void window.phoneBridge.startAndroidLan()}
+        onStop={() => void window.phoneBridge.stopAndroidLan()}
+        onRegenerateCode={() => void window.phoneBridge.regenerateAndroidCode()}
+        onCopyText={(text) => void window.phoneBridge.copyToClipboard(text)}
       />
     </div>
   );

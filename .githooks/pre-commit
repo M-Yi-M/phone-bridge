@@ -1,0 +1,5 @@
+#!/usr/bin/env sh
+set -eu
+
+echo "[pre-commit] Running automated code review scan on staged files..."
+node scripts/code-review-scan.mjs --staged

@@ -10,19 +10,21 @@ import {
   shell,
   Tray
 } from 'electron';
+import crypto from 'node:crypto';
 import path from 'node:path';
 import {
-  AirPlayConfig,
+  ActionResult,
   AppSettings,
   AppStateSnapshot,
   BridgeEvent,
   CallRecord,
   DeviceInfo,
-  MockActionType
+  MockActionType,
+  PhoneNotification
 } from '../shared/types';
 import { LocalStore } from './services/LocalStore';
 import { BleBridgeManager } from './services/BleBridgeManager';
-import { AirPlayManager } from './services/AirPlayManager';
+import { AndroidLanBridge, AndroidLanConnectedDevice } from './services/AndroidLanBridge';
 import { MockDeviceSimulator } from './services/MockDeviceSimulator';
 import { extractOtpCode } from '../shared/otp';
 
@@ -37,7 +39,7 @@ let isQuitting = false;
 
 let store: LocalStore;
 let bleBridge: BleBridgeManager;
-let airplayManager: AirPlayManager;
+let androidLan: AndroidLanBridge;
 let mockSim: MockDeviceSimulator;
 
 let devices: DeviceInfo[] = [];
@@ -47,6 +49,66 @@ let hasAttemptedAutoConnect = false;
 let hasTriggeredInitialSync = false;
 let syncingHistory = false;
 let disconnectDebounceTimer: NodeJS.Timeout | null = null;
+
+interface PendingBridgeRequest {
+  resolve: (res: ActionResult) => void;
+  timer: NodeJS.Timeout;
+  messageId?: string;
+  callId?: string;
+  callUid?: number;
+  phoneNumber?: string;
+}
+
+const BRIDGE_REQUEST_TIMEOUT_MS = 35_000;
+const pendingBridgeRequests = new Map<string, PendingBridgeRequest>();
+
+function createRequestId(prefix: string): string {
+  return `${prefix}-${crypto.randomUUID()}`;
+}
+
+function sanitizeSmsRecipient(raw: string): string | null {
+  if (/[\r\n\0]/.test(raw)) return null;
+  const cleaned = raw.replace(/^tel:/i, '').trim().replace(/[\s\-()]/g, '');
+  if (!/^\+?\d{2,24}$/.test(cleaned)) return null;
+  return cleaned;
+}
+
+function sanitizeDialNumber(raw: string): string | null {
+  if (/[\r\n\0]/.test(raw)) return null;
+  const stripped = raw.replace(/^tel:/i, '').trim().replace(/[\s\-()]/g, '');
+  if (!stripped || stripped.length > 32) return null;
+  if (!/^\+?\d+$/.test(stripped)) return null;
+  return stripped;
+}
+
+function sanitizeDisplayLabel(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const cleaned = raw.replace(/[\r\n\0]/g, ' ').trim();
+  return cleaned ? cleaned.slice(0, 100) : undefined;
+}
+
+function failAllPendingRequests(reason: string): void {
+  if (pendingBridgeRequests.size === 0) return;
+  for (const [reqId, pending] of pendingBridgeRequests.entries()) {
+    pendingBridgeRequests.delete(reqId);
+    clearTimeout(pending.timer);
+    if (pending.messageId) {
+      store.updateSmsStatus(pending.messageId, 'failed');
+    }
+    if (pending.callId) {
+      store.updateCallStatus(pending.callUid ?? 0, 'ended', pending.callId);
+      if (activeCall?.id === pending.callId) {
+        activeCall = null;
+      }
+    }
+    pending.resolve({
+      ok: false,
+      error: reason,
+      ...(pending.messageId ? { messageId: pending.messageId } : {}),
+      ...(pending.callId ? { callId: pending.callId } : {})
+    });
+  }
+}
 
 function buildSnapshot(): AppStateSnapshot {
   const settings = store.getSettings();
@@ -61,7 +123,7 @@ function buildSnapshot(): AppStateSnapshot {
     callHistory: store.getCallHistory(),
     contacts: store.getContacts(),
     activeCall,
-    airplay: airplayManager.getStatus(),
+    androidLan: androidLan.getStatus(),
     settings,
     bridgeHealthy: settings.mockMode ? true : bleBridge.isHealthy(),
     bridgeStatusText: settings.mockMode
@@ -206,16 +268,6 @@ function updateTrayMenu(): void {
         mainWindow?.focus();
       }
     },
-    {
-      label: snap.airplay.running ? '停止 AirPlay 无线投屏' : '开启 AirPlay 无线投屏',
-      click: () => {
-        if (snap.airplay.running) {
-          airplayManager.stop();
-        } else {
-          void airplayManager.start(snap.settings.mockMode);
-        }
-      }
-    },
     { type: 'separator' },
     {
       label: '退出 PhoneBridge',
@@ -258,8 +310,9 @@ function handleBridgeEvent(evt: BridgeEvent): void {
       bleBridge.send({ type: 'list_devices' });
       break;
     }
-    case 'device_list':
-      devices = evt.devices ?? [];
+    case 'device_list': {
+      const lanDevices = devices.filter((d) => d.transport === 'lan-wifi');
+      devices = [...(evt.devices ?? []), ...lanDevices];
       if (devices.length > 0) {
         const lastId = store.getSettings().lastDeviceId;
         const matched =
@@ -270,7 +323,12 @@ function handleBridgeEvent(evt: BridgeEvent): void {
           devices[0];
         activeDevice = matched;
 
-        if (!hasAttemptedAutoConnect && activeDevice && activeDevice.platform === 'ios') {
+        if (
+          !hasAttemptedAutoConnect &&
+          activeDevice &&
+          activeDevice.transport !== 'lan-wifi' &&
+          (activeDevice.platform === 'ios' || activeDevice.platform === 'android')
+        ) {
           hasAttemptedAutoConnect = true;
           bleBridge.send({ type: 'connect', deviceId: activeDevice.id });
         }
@@ -278,6 +336,7 @@ function handleBridgeEvent(evt: BridgeEvent): void {
         activeDevice = null;
       }
       break;
+    }
     case 'connection_state': {
       const target = devices.find(
         (d) => d.id === evt.deviceId || d.id === `ble|${evt.deviceId}` || d.name === evt.deviceName
@@ -424,6 +483,66 @@ function handleBridgeEvent(evt: BridgeEvent): void {
       }
       break;
     }
+    case 'sms_sent': {
+      const pending = evt.requestId ? pendingBridgeRequests.get(evt.requestId) : undefined;
+      if (pending && evt.requestId) {
+        pendingBridgeRequests.delete(evt.requestId);
+        clearTimeout(pending.timer);
+        const ok = Boolean(evt.success);
+        if (pending.messageId) {
+          store.updateSmsStatus(pending.messageId, ok ? 'sent' : 'failed');
+        }
+        pending.resolve(
+          ok
+            ? { ok: true, messageId: pending.messageId }
+            : { ok: false, error: evt.error || '短信发送失败', messageId: pending.messageId }
+        );
+      }
+      break;
+    }
+    case 'call_dialed': {
+      const pending = evt.requestId ? pendingBridgeRequests.get(evt.requestId) : undefined;
+      const ok = Boolean(evt.success);
+      if (pending && evt.requestId) {
+        pendingBridgeRequests.delete(evt.requestId);
+        clearTimeout(pending.timer);
+      }
+      if (!ok) {
+        const targetCallId =
+          pending?.callId ?? (activeCall?.status === 'dialing' ? activeCall.id : undefined);
+        const targetUid = pending?.callUid ?? activeCall?.uid ?? 0;
+        if (targetCallId) {
+          store.updateCallStatus(targetUid, 'ended', targetCallId);
+          if (activeCall?.id === targetCallId) {
+            activeCall = null;
+          }
+        }
+      }
+      if (pending) {
+        pending.resolve(
+          ok
+            ? { ok: true, callId: pending.callId }
+            : { ok: false, error: evt.error || '拨号失败', callId: pending.callId }
+        );
+      }
+      break;
+    }
+    case 'call_hangup': {
+      const pending = evt.requestId ? pendingBridgeRequests.get(evt.requestId) : undefined;
+      if (pending && evt.requestId) {
+        pendingBridgeRequests.delete(evt.requestId);
+        clearTimeout(pending.timer);
+      }
+      if (activeCall) {
+        store.updateCallStatus(activeCall.uid, 'ended', activeCall.id);
+        activeCall = null;
+      }
+      if (pending) {
+        const ok = evt.success !== false;
+        pending.resolve(ok ? { ok: true } : { ok: false, error: evt.error || '挂断失败' });
+      }
+      break;
+    }
     case 'error': {
       if (activeDevice && evt.message) {
         activeDevice.errorHint = evt.message;
@@ -451,6 +570,12 @@ function registerIpcHandlers(): void {
     store.updateSettings({ lastDeviceId: deviceId });
     if (store.getSettings().mockMode) {
       if (!mockSim.getDevice().connected) mockSim.toggleConnect();
+    } else if (deviceId.startsWith('android-lan|')) {
+      const target = devices.find((d) => d.id === deviceId);
+      if (target) {
+        target.errorHint = undefined;
+        activeDevice = target;
+      }
     } else {
       const target = devices.find((d) => d.id === deviceId);
       if (target) {
@@ -465,6 +590,9 @@ function registerIpcHandlers(): void {
   ipcMain.handle('pb:disconnect-device', () => {
     if (store.getSettings().mockMode) {
       if (mockSim.getDevice().connected) mockSim.toggleConnect();
+    } else if (activeDevice?.transport === 'lan-wifi') {
+      activeDevice.connected = false;
+      void androidLan.stop();
     } else {
       bleBridge.send({ type: 'disconnect' });
     }
@@ -490,7 +618,11 @@ function registerIpcHandlers(): void {
   ipcMain.handle('pb:dismiss-notification', (_e, uid: number) => {
     store.dismissNotification(uid);
     if (!store.getSettings().mockMode) {
-      bleBridge.send({ type: 'perform_action', uid, action: 'negative' });
+      if (activeDevice?.transport === 'lan-wifi') {
+        androidLan.queueCommand({ type: 'dismiss_notification', payload: { uid } });
+      } else {
+        bleBridge.send({ type: 'perform_action', uid, action: 'negative' });
+      }
     }
     broadcastState();
   });
@@ -506,8 +638,293 @@ function registerIpcHandlers(): void {
   });
 
   ipcMain.handle('pb:mark-thread-read', (_e, threadId: string) => {
-    store.markThreadRead(threadId);
+    if (typeof threadId === 'string' && threadId.trim()) {
+      store.markThreadRead(threadId);
+      broadcastState();
+    }
+  });
+
+  ipcMain.handle('pb:send-sms', async (_e, rawPayload: unknown): Promise<ActionResult> => {
+    if (!rawPayload || typeof rawPayload !== 'object') {
+      return { ok: false, error: '无效的短信发送参数' };
+    }
+    const payload = rawPayload as {
+      recipient?: unknown;
+      body?: unknown;
+      threadId?: unknown;
+      senderName?: unknown;
+    };
+
+    if (typeof payload.body !== 'string') {
+      return { ok: false, error: '短信内容不能为空' };
+    }
+    if (payload.body.includes('\0')) {
+      return { ok: false, error: '短信内容包含非法字符' };
+    }
+    const trimmedBody = payload.body.trim();
+    if (!trimmedBody) {
+      return { ok: false, error: '短信内容不能为空' };
+    }
+    if (trimmedBody.length > 1000) {
+      return { ok: false, error: '短信内容过长（最多 1000 字）' };
+    }
+
+    const threadId =
+      typeof payload.threadId === 'string' && payload.threadId.trim()
+        ? payload.threadId.trim().slice(0, 120)
+        : undefined;
+    const senderName = sanitizeDisplayLabel(payload.senderName);
+
+    const rawRecipient = typeof payload.recipient === 'string' ? payload.recipient.trim() : '';
+    let cleanPhone: string | null = rawRecipient ? sanitizeSmsRecipient(rawRecipient) : null;
+    if (!cleanPhone && rawRecipient) {
+      const resolvedFromRecipient = store.resolvePhoneNumberForThread(rawRecipient);
+      if (resolvedFromRecipient) {
+        cleanPhone = sanitizeSmsRecipient(resolvedFromRecipient);
+      }
+    }
+    if (!cleanPhone && threadId) {
+      const resolvedFromThread = store.resolvePhoneNumberForThread(threadId);
+      if (resolvedFromThread) {
+        cleanPhone = sanitizeSmsRecipient(resolvedFromThread);
+      }
+    }
+    if (!cleanPhone && senderName) {
+      const resolvedFromSender = store.resolvePhoneNumberForThread(senderName);
+      if (resolvedFromSender) {
+        cleanPhone = sanitizeSmsRecipient(resolvedFromSender);
+      }
+    }
+
+    if (!cleanPhone) {
+      return { ok: false, error: '未能识别有效的收件人手机号，请手动输入号码后重试' };
+    }
+
+    if (store.getSettings().mockMode) {
+      const { message } = store.addOutgoingSms({
+        threadId,
+        senderName,
+        phoneNumber: cleanPhone,
+        body: trimmedBody,
+        status: 'sent'
+      });
+      broadcastState();
+      return { ok: true, messageId: message.id };
+    }
+
+    if (activeDevice?.transport === 'lan-wifi') {
+      const { message } = store.addOutgoingSms({
+        threadId,
+        senderName,
+        phoneNumber: cleanPhone,
+        body: trimmedBody,
+        status: 'sending'
+      });
+      const queued = androidLan.queueCommand({
+        type: 'send_sms',
+        payload: { recipient: cleanPhone, body: trimmedBody, messageId: message.id }
+      });
+      if (!queued) {
+        store.updateSmsStatus(message.id, 'failed');
+        broadcastState();
+        return {
+          ok: false,
+          error: 'Android 局域网设备未连接，请先在「Android 局域网」完成配对',
+          messageId: message.id
+        };
+      }
+      store.updateSmsStatus(message.id, 'sent');
+      broadcastState();
+      return { ok: true, messageId: message.id };
+    }
+
+    const { message } = store.addOutgoingSms({
+      threadId,
+      senderName,
+      phoneNumber: cleanPhone,
+      body: trimmedBody,
+      status: 'sending'
+    });
     broadcastState();
+
+    const requestId = createRequestId('sms');
+    const sent = bleBridge.send({
+      type: 'send_sms',
+      requestId,
+      recipient: cleanPhone,
+      body: trimmedBody
+    });
+    if (!sent) {
+      store.updateSmsStatus(message.id, 'failed');
+      broadcastState();
+      return { ok: false, error: '蓝牙桥接服务未就绪', messageId: message.id };
+    }
+
+    return new Promise<ActionResult>((resolve) => {
+      const timer = setTimeout(() => {
+        pendingBridgeRequests.delete(requestId);
+        store.updateSmsStatus(message.id, 'failed');
+        broadcastState();
+        resolve({
+          ok: false,
+          error: '短信发送超时，请确认 iPhone 蓝牙已连接并开启「显示通知」',
+          messageId: message.id
+        });
+      }, BRIDGE_REQUEST_TIMEOUT_MS);
+
+      pendingBridgeRequests.set(requestId, {
+        resolve,
+        timer,
+        messageId: message.id,
+        phoneNumber: cleanPhone
+      });
+    });
+  });
+
+  ipcMain.handle('pb:dial-call', async (_e, rawPayload: unknown): Promise<ActionResult> => {
+    if (!rawPayload || typeof rawPayload !== 'object') {
+      return { ok: false, error: '无效的拨号参数' };
+    }
+    const payload = rawPayload as { phoneNumber?: unknown; callerName?: unknown };
+    if (typeof payload.phoneNumber !== 'string') {
+      return { ok: false, error: '请输入有效的电话号码' };
+    }
+    const cleanNumber = sanitizeDialNumber(payload.phoneNumber);
+    if (!cleanNumber) {
+      return { ok: false, error: '电话号码格式无效（仅支持数字及可选首位 + 号，且不超过 32 位）' };
+    }
+    const callerName = sanitizeDisplayLabel(payload.callerName);
+
+    const call = store.addOutgoingCall(cleanNumber, callerName);
+    activeCall = call;
+    broadcastState();
+
+    if (store.getSettings().mockMode) {
+      const callId = call.id;
+      const callUid = call.uid;
+      setTimeout(() => {
+        if (activeCall?.id === callId && activeCall.status === 'dialing') {
+          const updated = store.updateCallStatus(callUid, 'answered', callId);
+          if (updated) {
+            activeCall = updated;
+            broadcastState();
+          }
+        }
+      }, 1500);
+      return { ok: true, callId };
+    }
+
+    if (activeDevice?.transport === 'lan-wifi') {
+      const queued = androidLan.queueCommand({
+        type: 'dial_call',
+        payload: { phoneNumber: cleanNumber, callerName, callId: call.id }
+      });
+      if (!queued) {
+        store.updateCallStatus(call.uid, 'ended', call.id);
+        if (activeCall?.id === call.id) {
+          activeCall = null;
+        }
+        broadcastState();
+        return {
+          ok: false,
+          error: 'Android 局域网设备未连接，请先在「Android 局域网」完成配对',
+          callId: call.id
+        };
+      }
+      return { ok: true, callId: call.id };
+    }
+
+    const requestId = createRequestId('dial');
+    const sent = bleBridge.send({
+      type: 'dial_call',
+      requestId,
+      phoneNumber: cleanNumber,
+      callerName
+    });
+    if (!sent) {
+      store.updateCallStatus(call.uid, 'ended', call.id);
+      if (activeCall?.id === call.id) {
+        activeCall = null;
+      }
+      broadcastState();
+      return { ok: false, error: '蓝牙桥接服务未就绪', callId: call.id };
+    }
+
+    return new Promise<ActionResult>((resolve) => {
+      const timer = setTimeout(() => {
+        pendingBridgeRequests.delete(requestId);
+        store.updateCallStatus(call.uid, 'ended', call.id);
+        if (activeCall?.id === call.id) {
+          activeCall = null;
+        }
+        broadcastState();
+        resolve({
+          ok: false,
+          error: '拨号超时，请确认 iPhone 蓝牙通话 (HFP) 已连接',
+          callId: call.id
+        });
+      }, BRIDGE_REQUEST_TIMEOUT_MS);
+
+      pendingBridgeRequests.set(requestId, {
+        resolve,
+        timer,
+        callId: call.id,
+        callUid: call.uid,
+        phoneNumber: cleanNumber
+      });
+    });
+  });
+
+  ipcMain.handle('pb:hangup-call', async (): Promise<ActionResult> => {
+    if (store.getSettings().mockMode) {
+      if (activeCall) {
+        store.updateCallStatus(activeCall.uid, 'ended', activeCall.id);
+        activeCall = null;
+      }
+      broadcastState();
+      return { ok: true };
+    }
+
+    if (activeDevice?.transport === 'lan-wifi') {
+      androidLan.queueCommand({
+        type: 'hangup_call',
+        payload: { callId: activeCall?.id }
+      });
+      if (activeCall) {
+        store.updateCallStatus(activeCall.uid, 'ended', activeCall.id);
+        activeCall = null;
+      }
+      broadcastState();
+      return { ok: true };
+    }
+
+    const requestId = createRequestId('hangup');
+    const sent = bleBridge.send({ type: 'hangup_call', requestId });
+    if (!sent) {
+      if (activeCall) {
+        store.updateCallStatus(activeCall.uid, 'ended', activeCall.id);
+        activeCall = null;
+        broadcastState();
+      }
+      return { ok: false, error: '蓝牙桥接服务未就绪' };
+    }
+
+    return new Promise<ActionResult>((resolve) => {
+      const timer = setTimeout(() => {
+        pendingBridgeRequests.delete(requestId);
+        if (activeCall) {
+          store.updateCallStatus(activeCall.uid, 'ended', activeCall.id);
+          activeCall = null;
+          broadcastState();
+        }
+        resolve({ ok: false, error: '挂断指令超时' });
+      }, BRIDGE_REQUEST_TIMEOUT_MS);
+
+      pendingBridgeRequests.set(requestId, {
+        resolve,
+        timer
+      });
+    });
   });
 
   ipcMain.handle('pb:respond-call', (_e, uid: number, action: 'positive' | 'negative') => {
@@ -533,25 +950,26 @@ function registerIpcHandlers(): void {
     broadcastState();
   });
 
-  ipcMain.handle('pb:start-airplay', async () => {
-    await airplayManager.start(store.getSettings().mockMode);
-    broadcastState();
+  ipcMain.handle('pb:start-android-lan', async () => {
+    try {
+      return await androidLan.start();
+    } catch {
+      return androidLan.getStatus();
+    } finally {
+      broadcastState();
+    }
   });
 
-  ipcMain.handle('pb:stop-airplay', () => {
-    airplayManager.stop();
+  ipcMain.handle('pb:stop-android-lan', async () => {
+    await androidLan.stop();
     broadcastState();
+    return androidLan.getStatus();
   });
 
-  ipcMain.handle('pb:check-airplay-env', async () => {
-    await airplayManager.checkEnvironment();
+  ipcMain.handle('pb:regenerate-android-code', () => {
+    androidLan.regeneratePairingCode();
     broadcastState();
-  });
-
-  ipcMain.handle('pb:update-airplay-config', (_e, config: AirPlayConfig) => {
-    store.updateSettings({ airplay: config });
-    airplayManager.updateConfig(config);
-    broadcastState();
+    return androidLan.getStatus();
   });
 
   ipcMain.handle('pb:update-settings', (_e, patch: Partial<AppSettings>) => {
@@ -598,9 +1016,6 @@ function registerIpcHandlers(): void {
         showDesktopToast('来电提醒', `${call.caller} 正在呼叫您的 iPhone`);
         break;
       }
-      case 'toggle_airplay_client':
-        airplayManager.toggleMockClient();
-        break;
     }
     broadcastState();
   });
@@ -671,18 +1086,110 @@ app.whenReady().then(async () => {
   const dataPath = path.join(app.getPath('userData'), 'phone-bridge-data.json');
   store = new LocalStore(dataPath);
   mockSim = new MockDeviceSimulator();
-  airplayManager = new AirPlayManager(PROJECT_ROOT, store.getSettings().airplay);
   bleBridge = new BleBridgeManager(PROJECT_ROOT);
+  androidLan = new AndroidLanBridge();
 
   bleBridge.on('event', handleBridgeEvent);
-  bleBridge.on('status', () => broadcastState());
-  airplayManager.on('update', () => broadcastState());
+  bleBridge.on('status', (status?: { healthy?: boolean; text?: string }) => {
+    if (status && status.healthy === false) {
+      failAllPendingRequests(status.text || '蓝牙桥接服务已断开');
+    }
+    broadcastState();
+  });
+
+  androidLan.on('status', () => {
+    broadcastState();
+  });
+
+  androidLan.on('device_paired', (lanDev: AndroidLanConnectedDevice) => {
+    const lanDeviceInfo: DeviceInfo = {
+      id: lanDev.id,
+      name: lanDev.name,
+      platform: 'android',
+      connected: true,
+      paired: true,
+      batteryLevel: lanDev.batteryLevel,
+      lastSeenAt: lanDev.lastSeenAt,
+      transport: 'lan-wifi'
+    };
+    const withoutStaleLan = devices.filter(
+      (d) => !(d.transport === 'lan-wifi' && !d.connected && d.id !== lanDev.id)
+    );
+    const idx = withoutStaleLan.findIndex((d) => d.id === lanDev.id);
+    if (idx >= 0) {
+      withoutStaleLan[idx] = lanDeviceInfo;
+      devices = withoutStaleLan;
+    } else {
+      devices = [...withoutStaleLan, lanDeviceInfo];
+    }
+    if (!activeDevice || !activeDevice.connected) {
+      activeDevice = lanDeviceInfo;
+    }
+    broadcastState();
+  });
+
+  androidLan.on('device_disconnected', (payload: { id: string }) => {
+    const target = devices.find((d) => d.id === payload.id);
+    if (target) {
+      target.connected = false;
+    }
+    if (activeDevice?.id === payload.id) {
+      activeDevice.connected = false;
+    }
+    broadcastState();
+  });
+
+  androidLan.on('battery_update', (payload: { deviceId: string; batteryLevel: number | null }) => {
+    const target = devices.find((d) => d.id === payload.deviceId);
+    if (target) {
+      target.batteryLevel = payload.batteryLevel;
+    }
+    if (activeDevice?.id === payload.deviceId) {
+      activeDevice.batteryLevel = payload.batteryLevel;
+    }
+    broadcastState();
+  });
+
+  androidLan.on('notification_added', (payload: Omit<PhoneNotification, 'read' | 'dismissed'>) => {
+    const { notification, smsMessage } = store.addNotification(payload);
+    if (smsMessage) {
+      showDesktopToast(`新短信 · ${smsMessage.sender}`, smsMessage.body);
+    } else {
+      showDesktopToast(`${notification.appName} · ${notification.title}`, notification.message);
+    }
+    broadcastState();
+  });
+
+  androidLan.on(
+    'incoming_call',
+    (payload: { uid: number; caller: string; subtitle?: string; timestamp?: string }) => {
+      activeCall = store.addIncomingCall(
+        payload.uid,
+        payload.caller,
+        payload.subtitle,
+        payload.timestamp
+      );
+      showDesktopToast('来电提醒', `${activeCall.caller} 正在呼叫您的手机`);
+      if (mainWindow && mainWindow.isMinimized()) {
+        mainWindow.restore();
+      }
+      broadcastState();
+    }
+  );
+
+  androidLan.on('call_ended', () => {
+    if (activeCall) {
+      const nextStatus = activeCall.status === 'ringing' ? 'missed' : 'ended';
+      store.updateCallStatus(activeCall.uid, nextStatus, activeCall.id);
+      activeCall = null;
+    }
+    broadcastState();
+  });
 
   registerIpcHandlers();
   setupTray();
   createWindow();
 
-  await airplayManager.checkEnvironment();
   bleBridge.start();
 
   // Incremental MAP SMS polling: every 12s when connected; when disconnected, back off to 60s
@@ -690,7 +1197,14 @@ app.whenReady().then(async () => {
   let pollTick = 0;
   setInterval(() => {
     pollTick += 1;
-    if (store.getSettings().mockMode || syncingHistory || !activeDevice) return;
+    if (
+      store.getSettings().mockMode ||
+      syncingHistory ||
+      !activeDevice ||
+      activeDevice.transport === 'lan-wifi'
+    ) {
+      return;
+    }
     if (activeDevice.connected) {
       bleBridge.send({ type: 'sync_sms_quick' });
     } else {
@@ -714,8 +1228,9 @@ app.whenReady().then(async () => {
 
 app.on('before-quit', () => {
   isQuitting = true;
+  failAllPendingRequests('应用正在退出');
   bleBridge?.stop();
-  airplayManager?.stop();
+  void androidLan?.stop();
 });
 
 app.on('window-all-closed', () => {

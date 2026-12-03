@@ -24,6 +24,27 @@ public sealed class BleDeviceService : IAsyncDisposable
     private readonly AncsDataAssembler _assembler = new();
     private readonly ConcurrentDictionary<uint, AncsNotificationSourceEvent> _pendingEvents = new();
     private readonly SemaphoreSlim _controlPointLock = new(1, 1);
+    private string? _activeDeviceId;
+
+    public string? ActiveDeviceName { get; private set; }
+    public ulong? ActiveBluetoothAddress { get; private set; }
+
+    public static string DetectPlatform(string? deviceName)
+    {
+        if (string.IsNullOrWhiteSpace(deviceName))
+        {
+            return "android";
+        }
+
+        if (deviceName.Contains("iPhone", StringComparison.OrdinalIgnoreCase) ||
+            deviceName.Contains("iPad", StringComparison.OrdinalIgnoreCase) ||
+            deviceName.Contains("Apple", StringComparison.OrdinalIgnoreCase))
+        {
+            return "ios";
+        }
+
+        return "android";
+    }
 
     public void EnsureAncsAdvertisementStarted()
     {
@@ -196,19 +217,19 @@ public sealed class BleDeviceService : IAsyncDisposable
             isConnected = b;
         }
 
-        string platform = name.Contains("iPhone", StringComparison.OrdinalIgnoreCase) ||
-                          name.Contains("iPad", StringComparison.OrdinalIgnoreCase)
-            ? "ios"
-            : "android";
+        string platform = DetectPlatform(name);
 
         string taggedId = $"{kind}|{dev.Id}";
+        bool activeConnected = (_activeDevice != null && _activeDevice.Name == name &&
+                                _activeDevice.ConnectionStatus == BluetoothConnectionStatus.Connected) ||
+                               (_activeDevice == null && string.Equals(ActiveDeviceName, name, StringComparison.OrdinalIgnoreCase));
+
         results.Add(new WireDeviceInfo
         {
             Id = taggedId,
             Name = name,
             Platform = platform,
-            Connected = isConnected || (_activeDevice != null && _activeDevice.Name == name &&
-                                        _activeDevice.ConnectionStatus == BluetoothConnectionStatus.Connected),
+            Connected = isConnected || activeConnected,
             Paired = dev.Pairing.IsPaired,
             BatteryLevel = null,
             LastSeenAt = DateTime.UtcNow.ToString("O"),
@@ -224,6 +245,8 @@ public sealed class BleDeviceService : IAsyncDisposable
 
         JsonRpcWriter.EmitLog($"正在连接蓝牙设备: {deviceId}");
         BluetoothLEDevice? device = null;
+        string? resolvedName = null;
+        ulong? resolvedAddress = null;
 
         if (deviceId.StartsWith("classic|", StringComparison.Ordinal))
         {
@@ -231,6 +254,8 @@ public sealed class BleDeviceService : IAsyncDisposable
             using var classic = await BluetoothDevice.FromIdAsync(rawId);
             if (classic != null)
             {
+                resolvedName = classic.Name;
+                resolvedAddress = classic.BluetoothAddress;
                 device = await BluetoothLEDevice.FromBluetoothAddressAsync(classic.BluetoothAddress);
             }
         }
@@ -240,19 +265,37 @@ public sealed class BleDeviceService : IAsyncDisposable
                 ? deviceId["ble|".Length..]
                 : deviceId;
             device = await BluetoothLEDevice.FromIdAsync(rawId);
+            if (device != null)
+            {
+                resolvedName = device.Name;
+                resolvedAddress = device.BluetoothAddress;
+            }
         }
 
         if (device == null)
         {
-            JsonRpcWriter.EmitError("无法建立 BLE 低功耗蓝牙连接。请确认 iPhone 蓝牙已开启、靠近电脑，并在 iPhone 蓝牙详情中开启「共享系统通知」。", deviceId);
+            if (resolvedAddress.HasValue && DetectPlatform(resolvedName) == "android")
+            {
+                _activeDeviceId = deviceId;
+                ActiveDeviceName = resolvedName;
+                ActiveBluetoothAddress = resolvedAddress;
+                await CompleteAndroidClassicConnectionAsync(deviceId, resolvedAddress.Value, resolvedName, bleConnected: false);
+                return;
+            }
+
+            JsonRpcWriter.EmitError("无法建立蓝牙连接。请确认手机蓝牙已开启并靠近电脑；若为 iPhone，请在蓝牙详情中开启「共享系统通知」。", deviceId);
             return;
         }
 
         _activeDevice = device;
+        _activeDeviceId = deviceId;
+        ActiveDeviceName = string.IsNullOrWhiteSpace(device.Name) ? resolvedName : device.Name;
+        ActiveBluetoothAddress = device.BluetoothAddress != 0 ? device.BluetoothAddress : resolvedAddress;
+        bool isAndroid = DetectPlatform(ActiveDeviceName) == "android";
         _activeDevice.ConnectionStatusChanged += OnConnectionStatusChanged;
 
         // Wait briefly for our ANCS Solicitation advertisement (0x15) to wake a sleeping/locked iPhone
-        if (_activeDevice.ConnectionStatus != BluetoothConnectionStatus.Connected)
+        if (!isAndroid && _activeDevice.ConnectionStatus != BluetoothConnectionStatus.Connected)
         {
             var connectedTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             void OnWake(BluetoothLEDevice s, object _)
@@ -297,6 +340,16 @@ public sealed class BleDeviceService : IAsyncDisposable
             }
             if (gattResult.Status != GattCommunicationStatus.Success)
             {
+                if (isAndroid)
+                {
+                    await CompleteAndroidClassicConnectionAsync(
+                        deviceId,
+                        ActiveBluetoothAddress ?? device.BluetoothAddress,
+                        ActiveDeviceName,
+                        device.ConnectionStatus == BluetoothConnectionStatus.Connected);
+                    return;
+                }
+
                 JsonRpcWriter.EmitError(
                     $"获取 GATT 服务失败 ({gattResult.Status})。请确保 iPhone 蓝牙已开启并靠近电脑。",
                     deviceId);
@@ -313,13 +366,30 @@ public sealed class BleDeviceService : IAsyncDisposable
                 }
                 else if (service.Uuid == AncsParser.BatteryServiceUuid)
                 {
-                    await service.OpenAsync(GattSharingMode.SharedReadAndWrite);
-                    await SubscribeBatteryAsync(service);
+                    try
+                    {
+                        await service.OpenAsync(GattSharingMode.SharedReadAndWrite);
+                        await SubscribeBatteryAsync(service);
+                    }
+                    catch (Exception ex) when (isAndroid)
+                    {
+                        JsonRpcWriter.EmitLog($"跳过 Android BLE 电量服务（非致命）: {ex.Message}");
+                    }
                 }
             }
 
             if (!ancsReady)
             {
+                if (isAndroid)
+                {
+                    await CompleteAndroidClassicConnectionAsync(
+                        deviceId,
+                        ActiveBluetoothAddress ?? device.BluetoothAddress,
+                        ActiveDeviceName,
+                        device.ConnectionStatus == BluetoothConnectionStatus.Connected);
+                    return;
+                }
+
                 JsonRpcWriter.EmitError(
                     "未检测到 iPhone ANCS 通知服务。请在 iPhone「设置 → 蓝牙 → 本机电脑 ⓘ」中开启「共享系统通知」，并暂时关闭微软自带手机连接。",
                     deviceId);
@@ -333,9 +403,71 @@ public sealed class BleDeviceService : IAsyncDisposable
         }
         catch (Exception ex)
         {
+            if (isAndroid)
+            {
+                JsonRpcWriter.EmitLog($"Android BLE GATT 探测异常，回退经典蓝牙模式: {ex.Message}");
+                await CompleteAndroidClassicConnectionAsync(
+                    deviceId,
+                    ActiveBluetoothAddress ?? device.BluetoothAddress,
+                    ActiveDeviceName,
+                    device.ConnectionStatus == BluetoothConnectionStatus.Connected);
+                return;
+            }
+
             JsonRpcWriter.EmitError($"连接蓝牙服务异常: {ex.Message}", deviceId);
             EmitConnectionState(device, false);
         }
+    }
+
+    private static async Task CompleteAndroidClassicConnectionAsync(
+        string deviceId,
+        ulong bluetoothAddress,
+        string? deviceName,
+        bool bleConnected)
+    {
+        string displayName = string.IsNullOrWhiteSpace(deviceName) ? "Android 手机" : deviceName;
+        bool classicConnected = false;
+
+        try
+        {
+            using var classic = bluetoothAddress != 0
+                ? await BluetoothDevice.FromBluetoothAddressAsync(bluetoothAddress)
+                : null;
+            if (classic != null)
+            {
+                if (!string.IsNullOrWhiteSpace(classic.Name))
+                {
+                    displayName = classic.Name;
+                }
+                classicConnected = classic.ConnectionStatus == BluetoothConnectionStatus.Connected;
+            }
+        }
+        catch (Exception ex)
+        {
+            JsonRpcWriter.EmitLog($"检查 Android 经典蓝牙状态失败（非致命）: {ex.Message}");
+        }
+
+        bool isConnected = classicConnected || bleConnected;
+        if (isConnected)
+        {
+            JsonRpcWriter.EmitLog(
+                $"Android 设备 {displayName} 已通过经典蓝牙连接（PBAP 通讯录/通话记录、MAP 短信、HFP 通话已就绪；实时应用通知请使用 PhoneBridge 局域网伴侣）。");
+        }
+        else
+        {
+            JsonRpcWriter.EmitLog(
+                $"Android 设备 {displayName} 当前未处于蓝牙连接状态，请在手机蓝牙设置中点击本机电脑建立连接（连接后可使用 PBAP/MAP/HFP；实时应用通知请使用 PhoneBridge 局域网伴侣）。");
+        }
+
+        JsonRpcWriter.Emit(new
+        {
+            type = "connection_state",
+            deviceId,
+            deviceName = displayName,
+            connected = isConnected,
+            ancsReady = false,
+            timestamp = DateTime.UtcNow.ToString("O")
+        });
     }
 
     public async Task RefreshBatteryAsync()
@@ -454,6 +586,12 @@ public sealed class BleDeviceService : IAsyncDisposable
 
     private void OnConnectionStatusChanged(BluetoothLEDevice sender, object args)
     {
+        if (DetectPlatform(sender.Name) == "android")
+        {
+            // Android devices use Classic Bluetooth for PBAP/MAP/HFP; ignore transient BLE GATT disconnects
+            return;
+        }
+
         EmitConnectionState(sender, _notificationSource != null && sender.ConnectionStatus == BluetoothConnectionStatus.Connected);
     }
 
@@ -653,6 +791,22 @@ public sealed class BleDeviceService : IAsyncDisposable
                 timestamp = DateTime.UtcNow.ToString("O")
             });
         }
+        else if (!string.IsNullOrEmpty(ActiveDeviceName))
+        {
+            JsonRpcWriter.Emit(new
+            {
+                type = "connection_state",
+                deviceId = _activeDeviceId ?? ActiveBluetoothAddress?.ToString() ?? "classic",
+                deviceName = ActiveDeviceName,
+                connected = false,
+                ancsReady = false,
+                timestamp = DateTime.UtcNow.ToString("O")
+            });
+        }
+
+        _activeDeviceId = null;
+        ActiveDeviceName = null;
+        ActiveBluetoothAddress = null;
 
         _pendingEvents.Clear();
         _assembler.Reset();
@@ -664,7 +818,14 @@ public sealed class BleDeviceService : IAsyncDisposable
         await DisconnectAsync();
         if (_ancsAdvPublisher != null)
         {
-            try { _ancsAdvPublisher.Stop(); } catch { }
+            try
+            {
+                _ancsAdvPublisher.Stop();
+            }
+            catch
+            {
+                // Ignore errors when stopping advertisement publisher during disposal
+            }
             _ancsAdvPublisher = null;
         }
         _controlPointLock.Dispose();

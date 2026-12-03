@@ -14,9 +14,14 @@ public sealed class ObexClient : IDisposable
     private readonly DataWriter _writer;
     private readonly DataReader _reader;
     private uint? _connectionId;
+    private ushort _maxPacketLength = 0xFFFF;
+
+    private const int MaxPutChunkSize = 4096;
 
     private const byte OpConnect = 0x80;
     private const byte OpDisconnect = 0x81;
+    private const byte OpPut = 0x02;
+    private const byte OpPutFinal = 0x82;
     private const byte OpGetFinal = 0x83;
     private const byte OpSetPath = 0x85;
 
@@ -134,6 +139,108 @@ public sealed class ObexClient : IDisposable
         return bodyStream.ToArray();
     }
 
+    public async Task<(bool Success, byte RespCode, string? ReturnedName)> PutAsync(
+        string mimeType,
+        string? name,
+        byte[] bodyBytes,
+        byte[]? appParams = null,
+        CancellationToken ct = default)
+    {
+        bodyBytes ??= Array.Empty<byte>();
+        int offset = 0;
+        bool firstPacket = true;
+        byte respCode;
+        Dictionary<byte, byte[]> headers;
+
+        while (true)
+        {
+            using var req = new MemoryStream();
+            req.WriteByte(0x00); // opcode placeholder
+            req.Write(new byte[2]); // length placeholder
+
+            if (_connectionId.HasValue)
+            {
+                WriteUInt32Header(req, HdrConnectionId, _connectionId.Value);
+            }
+
+            bool isFirst = firstPacket;
+            if (firstPacket)
+            {
+                if (name != null)
+                {
+                    WriteUnicodeHeader(req, HdrName, name);
+                }
+                WriteAsciiNullHeader(req, HdrType, mimeType);
+                if (appParams is { Length: > 0 })
+                {
+                    WriteByteSeqHeader(req, HdrAppParams, appParams);
+                }
+                firstPacket = false;
+            }
+
+            int remaining = bodyBytes.Length - offset;
+            // Reserve 3 bytes for Body/EndOfBody header ID + 2-byte length
+            int maxAllowedInPacket = _maxPacketLength - (int)req.Length - 3;
+            int chunkSize = Math.Min(MaxPutChunkSize, Math.Max(0, maxAllowedInPacket));
+
+            bool isFinal;
+            if (remaining == 0)
+            {
+                WriteByteSeqHeader(req, HdrEndOfBody, ReadOnlySpan<byte>.Empty);
+                isFinal = true;
+            }
+            else if (chunkSize == 0)
+            {
+                if (!isFirst)
+                {
+                    throw new InvalidOperationException($"OBEX max packet length ({_maxPacketLength}) is too small to transmit PUT body.");
+                }
+                // Headers consumed available space on first packet; send headers-only PUT first
+                isFinal = false;
+            }
+            else if (remaining <= chunkSize)
+            {
+                WriteByteSeqHeader(req, HdrEndOfBody, bodyBytes.AsSpan(offset, remaining));
+                offset += remaining;
+                isFinal = true;
+            }
+            else
+            {
+                WriteByteSeqHeader(req, HdrBody, bodyBytes.AsSpan(offset, chunkSize));
+                offset += chunkSize;
+                isFinal = false;
+            }
+
+            var packet = FinalizePacket(req);
+            packet[0] = isFinal ? OpPutFinal : OpPut;
+
+            (respCode, headers) = await SendAndReceiveAsync(packet, isConnectResponse: false, ct);
+
+            if (isFinal)
+            {
+                break;
+            }
+
+            if (respCode != RespContinue)
+            {
+                return (false, respCode, null);
+            }
+        }
+
+        string? returnedName = null;
+        if (respCode == RespSuccess && headers.TryGetValue(HdrName, out var nameBytes) && nameBytes.Length >= 2)
+        {
+            int evenLen = nameBytes.Length & ~1;
+            var decoded = Encoding.BigEndianUnicode.GetString(nameBytes, 0, evenLen).TrimEnd('\0');
+            if (!string.IsNullOrEmpty(decoded))
+            {
+                returnedName = decoded;
+            }
+        }
+
+        return (respCode == RespSuccess, respCode, returnedName);
+    }
+
     public async Task DisconnectAsync(CancellationToken ct = default)
     {
         try
@@ -175,7 +282,19 @@ public sealed class ObexClient : IDisposable
         }
 
         var headers = new Dictionary<byte, byte[]>();
-        int offset = isConnectResponse ? 4 : 0; // skip version, flags, maxPacketLen for CONNECT response
+        int offset = 0;
+        if (isConnectResponse)
+        {
+            if (payload.Length >= 4)
+            {
+                ushort peerMax = BinaryPrimitives.ReadUInt16BigEndian(payload.AsSpan(2, 2));
+                if (peerMax >= 255)
+                {
+                    _maxPacketLength = peerMax;
+                }
+            }
+            offset = 4; // skip version, flags, maxPacketLen for CONNECT response
+        }
 
         while (offset < payload.Length)
         {
@@ -266,7 +385,7 @@ public sealed class ObexClient : IDisposable
         ms.Write(b);
     }
 
-    private static void WriteByteSeqHeader(MemoryStream ms, byte headerId, byte[] bytes)
+    private static void WriteByteSeqHeader(MemoryStream ms, byte headerId, ReadOnlySpan<byte> bytes)
     {
         ms.WriteByte(headerId);
         WriteUInt16BE(ms, (ushort)(3 + bytes.Length));

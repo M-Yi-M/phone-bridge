@@ -1,6 +1,5 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import os from 'node:os';
 import {
   AppSettings,
   CallRecord,
@@ -24,14 +23,28 @@ const DEFAULT_SETTINGS: AppSettings = {
   minimizeToTray: true,
   desktopNotifications: true,
   mockMode: false,
-  lastDeviceId: null,
-  airplay: {
-    serviceName: `PhoneBridge-${os.hostname().slice(0, 12)}`,
-    resolution: '1920x1080',
-    fps: 60,
-    audioEnabled: true
-  }
+  lastDeviceId: null
 };
+
+const PHONE_CANDIDATE_RE = /^[\d+\-\s()]{3,24}$/;
+
+function looksLikePhoneNumber(value?: string): boolean {
+  if (!value) return false;
+  const trimmed = value.trim();
+  return /\d/.test(trimmed) && PHONE_CANDIDATE_RE.test(trimmed);
+}
+
+function cleanSenderAddress(value?: string): string | undefined {
+  if (!value) return undefined;
+  const cleaned = value.replace(/^tel:/i, '').trim();
+  return /\d/.test(cleaned) ? cleaned : undefined;
+}
+
+function normalizePhoneForMatch(value?: string): string {
+  if (!value) return '';
+  const stripped = value.replace(/^tel:/i, '').replace(/[\s\-()]/g, '');
+  return /\d/.test(stripped) ? stripped : '';
+}
 
 export class LocalStore {
   private readonly filePath: string;
@@ -47,18 +60,29 @@ export class LocalStore {
       if (fs.existsSync(this.filePath)) {
         const raw = fs.readFileSync(this.filePath, 'utf-8');
         const parsed = JSON.parse(raw) as Partial<PersistedData>;
+        const rawSettings = parsed.settings as Partial<AppSettings> | undefined;
         return {
           notifications: Array.isArray(parsed.notifications) ? parsed.notifications : [],
           smsThreads: Array.isArray(parsed.smsThreads) ? parsed.smsThreads : [],
           callHistory: Array.isArray(parsed.callHistory) ? parsed.callHistory : [],
           contacts: Array.isArray(parsed.contacts) ? parsed.contacts : [],
           settings: {
-            ...DEFAULT_SETTINGS,
-            ...(parsed.settings ?? {}),
-            airplay: {
-              ...DEFAULT_SETTINGS.airplay,
-              ...(parsed.settings?.airplay ?? {})
-            }
+            minimizeToTray:
+              typeof rawSettings?.minimizeToTray === 'boolean'
+                ? rawSettings.minimizeToTray
+                : DEFAULT_SETTINGS.minimizeToTray,
+            desktopNotifications:
+              typeof rawSettings?.desktopNotifications === 'boolean'
+                ? rawSettings.desktopNotifications
+                : DEFAULT_SETTINGS.desktopNotifications,
+            mockMode:
+              typeof rawSettings?.mockMode === 'boolean'
+                ? rawSettings.mockMode
+                : DEFAULT_SETTINGS.mockMode,
+            lastDeviceId:
+              typeof rawSettings?.lastDeviceId === 'string' || rawSettings?.lastDeviceId === null
+                ? rawSettings.lastDeviceId
+                : DEFAULT_SETTINGS.lastDeviceId
           }
         };
       }
@@ -128,13 +152,22 @@ export class LocalStore {
   }
 
   mergeSyncedSms(
-    smsList: Array<{ handle: string; sender: string; body: string; timestamp: string }>,
+    smsList: Array<{
+      handle: string;
+      sender: string;
+      senderAddress?: string;
+      body: string;
+      timestamp: string;
+    }>,
     markNewUnread = false
   ): SmsMessage[] {
     const newlyAdded: SmsMessage[] = [];
+    let updatedMetadata = false;
     for (const item of smsList) {
       const sender = (item.sender || '未知发件人').trim();
       const threadId = sender.toLowerCase();
+      const resolvedPhone = cleanSenderAddress(item.senderAddress);
+      const normalizedPhone = normalizePhoneForMatch(resolvedPhone);
       const msgId = `map-${item.handle}`;
       const body = item.body || '';
       const msg: SmsMessage = {
@@ -144,14 +177,24 @@ export class LocalStore {
         body,
         timestamp: item.timestamp,
         read: !markNewUnread,
-        extractedOtp: extractOtpCode(body)
+        extractedOtp: extractOtpCode(body),
+        direction: 'incoming'
       };
 
-      let thread = this.data.smsThreads.find((t) => t.threadId === threadId);
+      let thread =
+        this.data.smsThreads.find((t) => t.threadId.toLowerCase() === threadId) ??
+        (normalizedPhone
+          ? this.data.smsThreads.find(
+              (t) =>
+                normalizePhoneForMatch(t.phoneNumber) === normalizedPhone ||
+                normalizePhoneForMatch(t.sender) === normalizedPhone
+            )
+          : undefined);
       if (!thread) {
         thread = {
           threadId,
           sender,
+          ...(resolvedPhone ? { phoneNumber: resolvedPhone } : {}),
           messages: [msg],
           unreadCount: markNewUnread ? 1 : 0,
           lastMessageAt: msg.timestamp,
@@ -159,26 +202,156 @@ export class LocalStore {
         };
         this.data.smsThreads.push(thread);
         newlyAdded.push(msg);
-      } else if (
-        !thread.messages.some(
-          (m) => m.id === msgId || (m.body === body && m.timestamp === item.timestamp)
-        )
-      ) {
-        thread.messages.push(msg);
-        thread.messages.sort((a, b) => a.timestamp.localeCompare(b.timestamp));
-        const latest = thread.messages[thread.messages.length - 1];
-        thread.lastMessageAt = latest.timestamp;
-        thread.lastMessagePreview = latest.body;
-        if (markNewUnread) {
-          thread.unreadCount += 1;
+      } else {
+        if (resolvedPhone && !thread.phoneNumber) {
+          thread.phoneNumber = resolvedPhone;
+          updatedMetadata = true;
         }
-        newlyAdded.push(msg);
+        if (
+          !thread.messages.some(
+            (m) => m.id === msgId || (m.body === body && m.timestamp === item.timestamp)
+          )
+        ) {
+          thread.messages.push(msg);
+          thread.messages.sort((a, b) => a.timestamp.localeCompare(b.timestamp));
+          const latest = thread.messages[thread.messages.length - 1];
+          thread.lastMessageAt = latest.timestamp;
+          thread.lastMessagePreview =
+            latest.direction === 'outgoing' ? `我: ${latest.body}` : latest.body;
+          if (markNewUnread) {
+            thread.unreadCount += 1;
+          }
+          newlyAdded.push(msg);
+        }
       }
     }
-    if (newlyAdded.length > 0) {
+    if (newlyAdded.length > 0 || updatedMetadata) {
       this.save();
     }
     return newlyAdded;
+  }
+
+  resolvePhoneNumberForThread(threadIdOrSender: string): string | null {
+    const query = (threadIdOrSender || '').trim();
+    if (!query) return null;
+
+    const queryLower = query.toLowerCase();
+    const thread = this.data.smsThreads.find(
+      (t) =>
+        t.threadId.toLowerCase() === queryLower ||
+        t.sender.trim().toLowerCase() === queryLower
+    );
+
+    if (thread?.phoneNumber && /\d/.test(thread.phoneNumber)) {
+      return thread.phoneNumber.trim();
+    }
+
+    if (looksLikePhoneNumber(query)) {
+      return query;
+    }
+
+    if (thread && looksLikePhoneNumber(thread.sender)) {
+      return thread.sender.trim();
+    }
+
+    const candidateNames = new Set<string>();
+    if (thread?.sender) candidateNames.add(thread.sender.trim().toLowerCase());
+    candidateNames.add(queryLower);
+
+    for (const contact of this.data.contacts) {
+      if (candidateNames.has(contact.name.trim().toLowerCase())) {
+        const phone = contact.phones.find((p) => p && /\d/.test(p));
+        if (phone) {
+          return phone.trim();
+        }
+      }
+    }
+
+    return null;
+  }
+
+  addOutgoingSms(params: {
+    threadId?: string;
+    senderName?: string;
+    phoneNumber: string;
+    body: string;
+    status?: 'sending' | 'sent' | 'failed';
+  }): { thread: SmsThread; message: SmsMessage } {
+    const cleanPhone = params.phoneNumber.trim();
+    const senderName = params.senderName?.trim() || undefined;
+    const normalizedPhone = normalizePhoneForMatch(cleanPhone);
+    const now = new Date().toISOString();
+
+    const message: SmsMessage = {
+      id: `out-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      uid: 0,
+      sender: '我',
+      body: params.body,
+      timestamp: now,
+      read: true,
+      extractedOtp: null,
+      direction: 'outgoing',
+      status: params.status ?? 'sending'
+    };
+
+    const targetThreadIdLower = params.threadId?.trim().toLowerCase();
+    const senderNameLower = senderName?.toLowerCase();
+
+    let thread =
+      (targetThreadIdLower
+        ? this.data.smsThreads.find((t) => t.threadId.toLowerCase() === targetThreadIdLower)
+        : undefined) ??
+      (normalizedPhone
+        ? this.data.smsThreads.find(
+            (t) =>
+              normalizePhoneForMatch(t.phoneNumber) === normalizedPhone ||
+              normalizePhoneForMatch(t.sender) === normalizedPhone
+          )
+        : undefined) ??
+      (senderNameLower
+        ? this.data.smsThreads.find(
+            (t) =>
+              t.sender.trim().toLowerCase() === senderNameLower ||
+              t.threadId.toLowerCase() === senderNameLower
+          )
+        : undefined);
+
+    if (!thread) {
+      const displaySender = senderName || cleanPhone;
+      thread = {
+        threadId: (params.threadId?.trim() || displaySender).toLowerCase(),
+        sender: displaySender,
+        phoneNumber: cleanPhone,
+        messages: [message],
+        unreadCount: 0,
+        lastMessageAt: now,
+        lastMessagePreview: `我: ${params.body}`
+      };
+      this.data.smsThreads.unshift(thread);
+    } else {
+      if (cleanPhone && !thread.phoneNumber) {
+        thread.phoneNumber = cleanPhone;
+      }
+      thread.messages.push(message);
+      thread.lastMessageAt = now;
+      thread.lastMessagePreview = `我: ${params.body}`;
+    }
+
+    this.data.smsThreads.sort((a, b) => b.lastMessageAt.localeCompare(a.lastMessageAt));
+    this.save();
+    return { thread, message };
+  }
+
+  updateSmsStatus(messageId: string, status: 'sending' | 'sent' | 'failed'): boolean {
+    for (const thread of this.data.smsThreads) {
+      const target = thread.messages.find((m) => m.id === messageId);
+      if (target) {
+        target.status = status;
+        this.save();
+        return true;
+      }
+    }
+    return false;
   }
 
   getSettings(): AppSettings {
@@ -188,11 +361,7 @@ export class LocalStore {
   updateSettings(patch: Partial<AppSettings>): AppSettings {
     this.data.settings = {
       ...this.data.settings,
-      ...patch,
-      airplay: {
-        ...this.data.settings.airplay,
-        ...(patch.airplay ?? {})
-      }
+      ...patch
     };
     this.save();
     return this.data.settings;
@@ -290,7 +459,8 @@ export class LocalStore {
   }
 
   markThreadRead(threadId: string): void {
-    const thread = this.data.smsThreads.find((t) => t.threadId === threadId);
+    const targetLower = threadId.toLowerCase();
+    const thread = this.data.smsThreads.find((t) => t.threadId.toLowerCase() === targetLower);
     if (thread) {
       if (thread.unreadCount > 0 || thread.messages.some((m) => !m.read)) {
         thread.unreadCount = 0;
@@ -311,7 +481,33 @@ export class LocalStore {
       subtitle,
       status: 'ringing',
       startedAt: now,
-      durationSec: 0
+      durationSec: 0,
+      direction: 'incoming'
+    };
+    this.data.callHistory = [record, ...this.data.callHistory].slice(0, 150);
+    this.save();
+    return record;
+  }
+
+  addOutgoingCall(phoneNumber: string, callerName?: string): CallRecord {
+    const cleanPhone = phoneNumber.trim();
+    const trimmedName = callerName?.trim();
+    const now = new Date().toISOString();
+    let uid = Date.now() % 100000000 || 1;
+    const usedUids = new Set(this.data.callHistory.map((c) => c.uid));
+    while (usedUids.has(uid)) {
+      uid = (uid + 1) % 100000000 || 1;
+    }
+    const record: CallRecord = {
+      id: `call-out-${uid}-${now}-${Math.random().toString(36).slice(2, 6)}`,
+      uid,
+      caller: trimmedName || cleanPhone,
+      subtitle: trimmedName ? cleanPhone : '电脑发起外呼',
+      status: 'dialing',
+      startedAt: now,
+      durationSec: 0,
+      direction: 'outgoing',
+      phoneNumber: cleanPhone
     };
     this.data.callHistory = [record, ...this.data.callHistory].slice(0, 150);
     this.save();
@@ -319,12 +515,14 @@ export class LocalStore {
   }
 
   updateCallStatus(uid: number, status: CallStatus, callId?: string): CallRecord | null {
-    // Prefer exact callId match; otherwise match an active (ringing/answered) call for this uid
+    // Prefer exact callId match; otherwise match an active (ringing/dialing/answered) call for this uid
     // so reused ANCS uids after reconnect never mutate an already completed call record.
     const record =
       (callId ? this.data.callHistory.find((c) => c.id === callId) : undefined) ??
       this.data.callHistory.find(
-        (c) => c.uid === uid && (c.status === 'ringing' || c.status === 'answered')
+        (c) =>
+          c.uid === uid &&
+          (c.status === 'ringing' || c.status === 'dialing' || c.status === 'answered')
       );
     if (!record) return null;
     record.status = status;
