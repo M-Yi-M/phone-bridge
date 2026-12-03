@@ -6,6 +6,7 @@ import {
   Menu,
   nativeImage,
   Notification,
+  powerMonitor,
   screen,
   shell,
   Tray
@@ -1199,10 +1200,27 @@ app.whenReady().then(async () => {
 
   bleBridge.start();
 
+  // Re-establish BLE ANCS subscription cleanly after Windows sleep/hibernation resume
+  powerMonitor.on('resume', () => {
+    if (
+      store.getSettings().mockMode ||
+      !activeDevice ||
+      activeDevice.transport === 'lan-wifi'
+    ) {
+      return;
+    }
+    const targetId = activeDevice.id;
+    setTimeout(() => {
+      if (!isQuitting && !store.getSettings().mockMode && activeDevice?.id === targetId) {
+        bleBridge.send({ type: 'connect', deviceId: targetId });
+      }
+    }, 2500);
+  });
+
   // Incremental MAP SMS polling: every 12s when connected; when disconnected, back off to 60s
-  // while attempting BLE auto-reconnect every 24s so we don't spam OBEX errors.
+  // while attempting BLE auto-reconnect every 24s (also recover iOS when BLE connected but ANCS not ready).
   let pollTick = 0;
-  setInterval(() => {
+  const pollTimer = setInterval(() => {
     pollTick += 1;
     if (
       store.getSettings().mockMode ||
@@ -1214,6 +1232,9 @@ app.whenReady().then(async () => {
     }
     if (activeDevice.connected) {
       bleBridge.send({ type: 'sync_sms_quick' });
+      if (activeDevice.platform === 'ios' && !activeDevice.ancsReady && pollTick % 2 === 0) {
+        bleBridge.send({ type: 'connect', deviceId: activeDevice.id });
+      }
     } else {
       if (pollTick % 2 === 0) {
         bleBridge.send({ type: 'connect', deviceId: activeDevice.id });
@@ -1230,6 +1251,10 @@ app.whenReady().then(async () => {
     } else {
       mainWindow?.show();
     }
+  });
+
+  app.on('before-quit', () => {
+    clearInterval(pollTimer);
   });
 });
 

@@ -22,8 +22,12 @@ public sealed class BleDeviceService : IAsyncDisposable
     private GattCharacteristic? _batteryCharacteristic;
 
     private readonly AncsDataAssembler _assembler = new();
+    private readonly object _assemblerLock = new();
     private readonly ConcurrentDictionary<uint, AncsNotificationSourceEvent> _pendingEvents = new();
     private readonly SemaphoreSlim _controlPointLock = new(1, 1);
+    private readonly SemaphoreSlim _resubscribeLock = new(1, 1);
+    private volatile bool _ancsSubscribed;
+    private volatile bool _isDisposed;
     private string? _activeDeviceId;
 
     public string? ActiveDeviceName { get; private set; }
@@ -48,16 +52,54 @@ public sealed class BleDeviceService : IAsyncDisposable
 
     public void EnsureAncsAdvertisementStarted()
     {
-        if (_ancsAdvPublisher != null) return;
+        if (_isDisposed) return;
+        if (_ancsAdvPublisher != null)
+        {
+            if (_ancsAdvPublisher.Status is BluetoothLEAdvertisementPublisherStatus.Started
+                or BluetoothLEAdvertisementPublisherStatus.Waiting)
+            {
+                return;
+            }
+            try
+            {
+                _ancsAdvPublisher.Start();
+                JsonRpcWriter.EmitLog("已重新拉起 BLE ANCS 服务征集广播 (0x15)。");
+                return;
+            }
+            catch
+            {
+                // Recreate publisher below if restarting the previous instance fails
+                _ancsAdvPublisher.StatusChanged -= OnAdvPublisherStatusChanged;
+                _ancsAdvPublisher = null;
+            }
+        }
         try
         {
             _ancsAdvPublisher = CreateAncsSolicitationPublisher();
+            _ancsAdvPublisher.StatusChanged += OnAdvPublisherStatusChanged;
             _ancsAdvPublisher.Start();
             JsonRpcWriter.EmitLog("已启动 BLE ANCS 服务征集广播 (0x15)，支持 iPhone 息屏自动连接与秒推。");
         }
         catch (Exception ex)
         {
             JsonRpcWriter.EmitLog($"启动 ANCS 广播失败: {ex.Message}");
+        }
+    }
+
+    private void OnAdvPublisherStatusChanged(BluetoothLEAdvertisementPublisher sender, BluetoothLEAdvertisementPublisherStatusChangedEventArgs args)
+    {
+        if (_isDisposed) return;
+        if (args.Status is BluetoothLEAdvertisementPublisherStatus.Stopped or BluetoothLEAdvertisementPublisherStatus.Aborted)
+        {
+            JsonRpcWriter.EmitLog($"BLE ANCS 广播中断 (Status={args.Status}, Error={args.Error})，将在 2 秒后自动重启...");
+            _ = Task.Run(async () =>
+            {
+                await Task.Delay(2000);
+                if (!_isDisposed)
+                {
+                    EnsureAncsAdvertisementStarted();
+                }
+            });
         }
     }
 
@@ -323,6 +365,7 @@ public sealed class BleDeviceService : IAsyncDisposable
             if (_gattSession != null)
             {
                 _gattSession.MaintainConnection = true;
+                _gattSession.SessionStatusChanged += OnGattSessionStatusChanged;
             }
         }
         catch (Exception ex)
@@ -377,6 +420,8 @@ public sealed class BleDeviceService : IAsyncDisposable
                     }
                 }
             }
+
+            _ancsSubscribed = ancsReady;
 
             if (!ancsReady)
             {
@@ -584,6 +629,23 @@ public sealed class BleDeviceService : IAsyncDisposable
         }
     }
 
+    private void OnGattSessionStatusChanged(GattSession sender, GattSessionStatusChangedEventArgs args)
+    {
+        var dev = _activeDevice;
+        if (dev == null || DetectPlatform(dev.Name) == "android") return;
+
+        if (args.Status == GattSessionStatus.Closed)
+        {
+            _ancsSubscribed = false;
+            EnsureAncsAdvertisementStarted();
+            EmitConnectionState(dev, false);
+        }
+        else if (args.Status == GattSessionStatus.Active && !_ancsSubscribed && dev.ConnectionStatus == BluetoothConnectionStatus.Connected)
+        {
+            _ = Task.Run(() => ResubscribeActiveDeviceAsync(dev, "GattSession Active"));
+        }
+    }
+
     private void OnConnectionStatusChanged(BluetoothLEDevice sender, object args)
     {
         if (DetectPlatform(sender.Name) == "android")
@@ -592,7 +654,135 @@ public sealed class BleDeviceService : IAsyncDisposable
             return;
         }
 
-        EmitConnectionState(sender, _notificationSource != null && sender.ConnectionStatus == BluetoothConnectionStatus.Connected);
+        if (sender.ConnectionStatus == BluetoothConnectionStatus.Disconnected)
+        {
+            // BLE disconnect invalidates existing WinRT GATT CCCD subscriptions; mark unsubscribed
+            // so reconnect always re-writes Notify CCCD instead of leaving zombie handlers.
+            _ancsSubscribed = false;
+            _pendingEvents.Clear();
+            lock (_assemblerLock)
+            {
+                _assembler.Reset();
+            }
+            EnsureAncsAdvertisementStarted();
+            JsonRpcWriter.EmitLog($"BLE 链路已断开 ({sender.Name})，等待广播自动唤醒重连...");
+            EmitConnectionState(sender, false);
+            return;
+        }
+
+        // Reconnected: re-subscribe ANCS & Battery CCCD if previously dropped
+        if (!_ancsSubscribed)
+        {
+            EmitConnectionState(sender, false);
+            _ = Task.Run(() => ResubscribeActiveDeviceAsync(sender, "BLE Reconnected"));
+        }
+        else
+        {
+            EmitConnectionState(sender, true);
+        }
+    }
+
+    private async Task ResubscribeActiveDeviceAsync(BluetoothLEDevice device, string trigger)
+    {
+        if (!await _resubscribeLock.WaitAsync(0))
+        {
+            return;
+        }
+        try
+        {
+            if (_isDisposed || !ReferenceEquals(_activeDevice, device) || _ancsSubscribed)
+            {
+                return;
+            }
+
+            JsonRpcWriter.EmitLog($"检测到 {trigger} ({device.Name})，正在自动重建 ANCS 与电量订阅...");
+            // Brief settle delay so iOS finishes encrypted BLE link re-establishment before CCCD writes
+            await Task.Delay(600);
+            if (_isDisposed || !ReferenceEquals(_activeDevice, device) || device.ConnectionStatus != BluetoothConnectionStatus.Connected)
+            {
+                return;
+            }
+
+            ReleaseGattSubscriptions();
+
+            var gattResult = await device.GetGattServicesAsync(BluetoothCacheMode.Cached);
+            if (gattResult.Status != GattCommunicationStatus.Success || gattResult.Services.Count == 0)
+            {
+                gattResult = await device.GetGattServicesAsync(BluetoothCacheMode.Uncached);
+            }
+            if (gattResult.Status != GattCommunicationStatus.Success)
+            {
+                JsonRpcWriter.EmitLog($"自动重建 ANCS 订阅失败：GetGattServices={gattResult.Status}");
+                EmitConnectionState(device, false);
+                return;
+            }
+
+            bool ancsOk = false;
+            foreach (var service in gattResult.Services)
+            {
+                if (service.Uuid == AncsParser.AncsServiceUuid)
+                {
+                    await service.OpenAsync(GattSharingMode.SharedReadAndWrite);
+                    ancsOk = await SubscribeAncsAsync(service);
+                }
+                else if (service.Uuid == AncsParser.BatteryServiceUuid)
+                {
+                    try
+                    {
+                        await service.OpenAsync(GattSharingMode.SharedReadAndWrite);
+                        await SubscribeBatteryAsync(service);
+                    }
+                    catch (Exception ex)
+                    {
+                        JsonRpcWriter.EmitLog($"重建电量订阅跳过（非致命）: {ex.Message}");
+                    }
+                }
+            }
+
+            _ancsSubscribed = ancsOk;
+            JsonRpcWriter.EmitLog(ancsOk
+                ? $"自动重建 {device.Name} ANCS 通知订阅成功！"
+                : $"自动重建 {device.Name} ANCS 通知订阅未就绪，稍后将重试。");
+            EmitConnectionState(device, ancsOk);
+        }
+        catch (Exception ex)
+        {
+            _ancsSubscribed = false;
+            JsonRpcWriter.EmitLog($"自动重建 ANCS 订阅异常: {ex.Message}");
+            if (ReferenceEquals(_activeDevice, device))
+            {
+                EmitConnectionState(device, false);
+            }
+        }
+        finally
+        {
+            _resubscribeLock.Release();
+        }
+    }
+
+    private void ReleaseGattSubscriptions()
+    {
+        if (_notificationSource != null)
+        {
+            _notificationSource.ValueChanged -= OnNotificationSourceValueChanged;
+            _notificationSource = null;
+        }
+        if (_dataSource != null)
+        {
+            _dataSource.ValueChanged -= OnDataSourceValueChanged;
+            _dataSource = null;
+        }
+        if (_batteryCharacteristic != null)
+        {
+            _batteryCharacteristic.ValueChanged -= OnBatteryValueChanged;
+            _batteryCharacteristic = null;
+        }
+
+        _controlPoint = null;
+        _ancsService?.Dispose();
+        _ancsService = null;
+        _batteryService?.Dispose();
+        _batteryService = null;
     }
 
     private void OnBatteryValueChanged(GattCharacteristic sender, GattValueChangedEventArgs args)
@@ -681,9 +871,13 @@ public sealed class BleDeviceService : IAsyncDisposable
         try
         {
             byte[] raw = args.CharacteristicValue.ToArray();
-            if (!_assembler.TryAppendAndParse(raw, out var details) || details == null)
+            AncsNotificationDetails? details;
+            lock (_assemblerLock)
             {
-                return;
+                if (!_assembler.TryAppendAndParse(raw, out details) || details == null)
+                {
+                    return;
+                }
             }
 
             _pendingEvents.TryRemove(details.NotificationUid, out var srcEvt);
@@ -727,7 +921,10 @@ public sealed class BleDeviceService : IAsyncDisposable
         catch (Exception ex)
         {
             JsonRpcWriter.EmitLog($"解析 ANCS DataSource 异常: {ex.Message}");
-            _assembler.Reset();
+            lock (_assemblerLock)
+            {
+                _assembler.Reset();
+            }
         }
     }
 
@@ -746,29 +943,11 @@ public sealed class BleDeviceService : IAsyncDisposable
 
     public Task DisconnectAsync()
     {
-        if (_notificationSource != null)
-        {
-            _notificationSource.ValueChanged -= OnNotificationSourceValueChanged;
-            _notificationSource = null;
-        }
-        if (_dataSource != null)
-        {
-            _dataSource.ValueChanged -= OnDataSourceValueChanged;
-            _dataSource = null;
-        }
-        if (_batteryCharacteristic != null)
-        {
-            _batteryCharacteristic.ValueChanged -= OnBatteryValueChanged;
-            _batteryCharacteristic = null;
-        }
-
-        _controlPoint = null;
-        _ancsService?.Dispose();
-        _ancsService = null;
-        _batteryService?.Dispose();
-        _batteryService = null;
+        _ancsSubscribed = false;
+        ReleaseGattSubscriptions();
         if (_gattSession != null)
         {
+            _gattSession.SessionStatusChanged -= OnGattSessionStatusChanged;
             _gattSession.MaintainConnection = false;
             _gattSession.Dispose();
             _gattSession = null;
@@ -809,17 +988,22 @@ public sealed class BleDeviceService : IAsyncDisposable
         ActiveBluetoothAddress = null;
 
         _pendingEvents.Clear();
-        _assembler.Reset();
+        lock (_assemblerLock)
+        {
+            _assembler.Reset();
+        }
         return Task.CompletedTask;
     }
 
     public async ValueTask DisposeAsync()
     {
+        _isDisposed = true;
         await DisconnectAsync();
         if (_ancsAdvPublisher != null)
         {
             try
             {
+                _ancsAdvPublisher.StatusChanged -= OnAdvPublisherStatusChanged;
                 _ancsAdvPublisher.Stop();
             }
             catch
@@ -829,5 +1013,6 @@ public sealed class BleDeviceService : IAsyncDisposable
             _ancsAdvPublisher = null;
         }
         _controlPointLock.Dispose();
+        _resubscribeLock.Dispose();
     }
 }
