@@ -7,6 +7,7 @@ import {
   nativeImage,
   Notification,
   powerMonitor,
+  safeStorage,
   screen,
   shell,
   Tray
@@ -20,12 +21,16 @@ import {
   BridgeEvent,
   CallRecord,
   DeviceInfo,
+  EmailAccountInput,
+  EmailMessage,
   MockActionType,
   PhoneNotification
 } from '../shared/types';
 import { LocalStore } from './services/LocalStore';
 import { BleBridgeManager } from './services/BleBridgeManager';
 import { AndroidLanBridge, AndroidLanConnectedDevice } from './services/AndroidLanBridge';
+import { EmailCredentialStore } from './services/EmailCredentialStore';
+import { EmailOtpService, EmailSyncBatchEvent } from './services/EmailOtpService';
 import { MockDeviceSimulator } from './services/MockDeviceSimulator';
 import { extractOtpCode } from '../shared/otp';
 
@@ -48,6 +53,7 @@ let isQuitting = false;
 let store: LocalStore;
 let bleBridge: BleBridgeManager;
 let androidLan: AndroidLanBridge;
+let emailService: EmailOtpService;
 let mockSim: MockDeviceSimulator;
 
 let devices: DeviceInfo[] = [];
@@ -56,6 +62,8 @@ let activeCall: CallRecord | null = null;
 let hasAttemptedAutoConnect = false;
 let hasTriggeredInitialSync = false;
 let syncingHistory = false;
+let syncingEmail = false;
+let emailNotifCounter = 800_000_000;
 let disconnectDebounceTimer: NodeJS.Timeout | null = null;
 
 interface PendingBridgeRequest {
@@ -132,6 +140,9 @@ function buildSnapshot(): AppStateSnapshot {
     contacts: store.getContacts(),
     activeCall,
     androidLan: androidLan.getStatus(),
+    emailAccounts: emailService ? emailService.getAccounts() : [],
+    emailMessages: store.getEmailMessages(),
+    syncingEmail,
     settings,
     bridgeHealthy: settings.mockMode ? true : bleBridge.isHealthy(),
     bridgeStatusText: settings.mockMode
@@ -157,16 +168,26 @@ function escapeHtml(text: string): string {
     .replace(/"/g, '&quot;');
 }
 
-function showFloatingToast(title: string, body: string): void {
+interface ToastOptions {
+  explicitOtp?: string | null;
+  autoCopied?: boolean;
+}
+
+function showFloatingToast(title: string, body: string, options?: ToastOptions): void {
   const workArea = screen.getPrimaryDisplay().workArea;
   const width = 360;
   const height = 116;
   const x = workArea.x + workArea.width - width - 16;
   const y = workArea.y + workArea.height - height - 16;
 
-  const otp = extractOtpCode(body);
+  const otp = options?.explicitOtp ?? extractOtpCode(body);
   lastToastCopyText = otp ?? body;
-  const actionHint = otp ? `点击复制验证码：${otp}` : '点击复制整条消息';
+  const autoCopied = Boolean(options?.autoCopied && otp);
+  const actionHint = autoCopied
+    ? `✓ 已自动复制验证码：${otp}（点击可再次复制）`
+    : otp
+      ? `点击复制验证码：${otp}`
+      : '点击复制整条消息';
 
   if (!toastWindow || toastWindow.isDestroyed()) {
     toastWindow = new BrowserWindow({
@@ -217,7 +238,7 @@ function showFloatingToast(title: string, body: string): void {
     .dot{width:8px;height:8px;border-radius:999px;background:#f08a6c;flex-shrink:0;}
     .title{font-size:13px;font-weight:600;color:#f9b59f;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
     .body{font-size:12.5px;line-height:1.4;color:#e8e1dc;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;}
-    .hint{font-size:11px;color:${otp ? '#f7a890' : '#a39a95'};font-weight:${otp ? '600' : '400'};}
+    .hint{font-size:11px;color:${autoCopied ? '#6ee7b7' : otp ? '#f7a890' : '#a39a95'};font-weight:${otp ? '600' : '400'};}
   </style></head><body>
     <div class="card" onclick="location.href='phonebridge://copy'">
       <button class="close" title="仅关闭提示" onclick="event.stopPropagation();location.href='phonebridge://dismiss'">×</button>
@@ -239,9 +260,9 @@ function showFloatingToast(title: string, body: string): void {
   }, 10000);
 }
 
-function showDesktopToast(title: string, body: string): void {
+function showDesktopToast(title: string, body: string, options?: ToastOptions): void {
   if (!store.getSettings().desktopNotifications) return;
-  showFloatingToast(title, body);
+  showFloatingToast(title, body, options);
   if (Notification.isSupported()) {
     const toast = new Notification({ title, body, silent: false });
     toast.on('click', () => {
@@ -252,6 +273,38 @@ function showDesktopToast(title: string, body: string): void {
     });
     toast.show();
   }
+}
+
+function notifyNewOtpEmail(msg: EmailMessage): void {
+  const otp = msg.extractedOtp;
+  if (!otp) return;
+
+  const shouldAutoCopy = store.getSettings().autoCopyEmailOtp;
+  if (shouldAutoCopy) {
+    clipboard.writeText(otp);
+  }
+
+  emailNotifCounter += 1;
+  store.addNotification({
+    uid: emailNotifCounter,
+    deviceId: msg.accountId,
+    appId: 'email.imap',
+    appName: '邮箱验证码',
+    category: 'email',
+    title: msg.subject,
+    subtitle: msg.id,
+    message: `验证码 ${otp} · ${msg.from}`,
+    timestamp: msg.receivedAt
+  });
+
+  showDesktopToast(
+    `邮箱验证码 · ${msg.from}`,
+    `${msg.subject}\n${msg.snippet}`,
+    {
+      explicitOtp: otp,
+      autoCopied: shouldAutoCopy
+    }
+  );
 }
 
 function createTrayIcon(): Electron.NativeImage {
@@ -1024,7 +1077,59 @@ function registerIpcHandlers(): void {
         showDesktopToast('来电提醒', `${call.caller} 正在呼叫您的 iPhone`);
         break;
       }
+      case 'send_email_otp': {
+        const code = String(Math.floor(100000 + Math.random() * 900000));
+        const now = new Date().toISOString();
+        const mockEmail: EmailMessage = {
+          id: `mock-mail:${Date.now()}`,
+          accountId: 'mock-account',
+          accountEmail: 'demo@qq.com',
+          uid: Date.now() % 1000000,
+          from: 'GitHub <noreply@github.com>',
+          subject: `[GitHub] Please verify your device (${code})`,
+          snippet: `Your verification code is ${code}. It will expire in 10 minutes.`,
+          textBody: `Hi there,\n\nA sign in attempt requires further verification.\n\nVerification code: ${code}\n\nThis code expires in 10 minutes. If you did not attempt to sign in, please ignore this email.`,
+          receivedAt: now,
+          read: false,
+          extractedOtp: code,
+          isOtpEmail: true
+        };
+        store.mergeEmailMessages([mockEmail], false);
+        notifyNewOtpEmail(mockEmail);
+        break;
+      }
     }
+    broadcastState();
+  });
+
+  ipcMain.handle('pb:email-add-account', async (_e, input: EmailAccountInput) => {
+    const res = await emailService.addAccount(input);
+    broadcastState();
+    return res;
+  });
+
+  ipcMain.handle('pb:email-remove-account', (_e, accountId: string) => {
+    if (typeof accountId === 'string' && accountId.trim()) {
+      emailService.removeAccount(accountId);
+      store.removeEmailMessagesByAccount(accountId);
+      broadcastState();
+    }
+  });
+
+  ipcMain.handle('pb:email-sync-now', async () => {
+    await emailService.syncAllNow();
+    broadcastState();
+  });
+
+  ipcMain.handle('pb:email-mark-read', (_e, emailId: string) => {
+    if (typeof emailId === 'string' && emailId.trim()) {
+      store.markEmailRead(emailId);
+      broadcastState();
+    }
+  });
+
+  ipcMain.handle('pb:email-mark-all-read', (_e, accountId?: string) => {
+    store.markAllEmailsRead(typeof accountId === 'string' ? accountId : undefined);
     broadcastState();
   });
 
@@ -1092,10 +1197,41 @@ app.whenReady().then(async () => {
   app.setAppUserModelId(process.execPath);
 
   const dataPath = path.join(app.getPath('userData'), 'phone-bridge-data.json');
+  const emailCredPath = path.join(app.getPath('userData'), 'email-accounts.json');
   store = new LocalStore(dataPath);
   mockSim = new MockDeviceSimulator();
-  bleBridge = new BleBridgeManager(PROJECT_ROOT, getResourcesDir(PROJECT_ROOT));
+  const bleLogPath = path.join(app.getPath('userData'), 'ble-bridge.log');
+  bleBridge = new BleBridgeManager(PROJECT_ROOT, getResourcesDir(PROJECT_ROOT), bleLogPath);
   androidLan = new AndroidLanBridge();
+  const emailCredStore = new EmailCredentialStore(emailCredPath, {
+    isAvailable: () => safeStorage.isEncryptionAvailable(),
+    encrypt: (plainText: string) => safeStorage.encryptString(plainText).toString('base64'),
+    decrypt: (cipherTextBase64: string) =>
+      safeStorage.decryptString(Buffer.from(cipherTextBase64, 'base64'))
+  });
+  emailService = new EmailOtpService(emailCredStore);
+
+  emailService.on('accounts_changed', () => {
+    broadcastState();
+  });
+
+  emailService.on('sync_state', (syncing: boolean) => {
+    syncingEmail = syncing;
+    broadcastState();
+  });
+
+  emailService.on('new_emails', (batch: EmailSyncBatchEvent) => {
+    const added = store.mergeEmailMessages(batch.messages, batch.isInitialSync);
+    if (!batch.isInitialSync && added.length > 0) {
+      const otpEmails = added
+        .filter((m) => m.isOtpEmail && m.extractedOtp)
+        .sort((a, b) => a.receivedAt.localeCompare(b.receivedAt));
+      for (const msg of otpEmails) {
+        notifyNewOtpEmail(msg);
+      }
+    }
+    broadcastState();
+  });
 
   bleBridge.on('event', handleBridgeEvent);
   bleBridge.on('status', (status?: { healthy?: boolean; text?: string }) => {
@@ -1199,9 +1335,15 @@ app.whenReady().then(async () => {
   createWindow();
 
   bleBridge.start();
+  emailService.start();
 
-  // Re-establish BLE ANCS subscription cleanly after Windows sleep/hibernation resume
+  // Re-establish BLE ANCS subscription & refresh email mailboxes after Windows sleep/hibernation resume
   powerMonitor.on('resume', () => {
+    setTimeout(() => {
+      if (!isQuitting) {
+        void emailService?.syncAllNow();
+      }
+    }, 3000);
     if (
       store.getSettings().mockMode ||
       !activeDevice ||
@@ -1262,6 +1404,7 @@ app.on('before-quit', () => {
   isQuitting = true;
   failAllPendingRequests('应用正在退出');
   bleBridge?.stop();
+  emailService?.stopAll();
   void androidLan?.stop();
 });
 

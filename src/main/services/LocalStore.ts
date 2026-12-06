@@ -5,6 +5,7 @@ import {
   CallRecord,
   CallStatus,
   ContactItem,
+  EmailMessage,
   PhoneNotification,
   SmsMessage,
   SmsThread
@@ -16,6 +17,7 @@ export interface PersistedData {
   smsThreads: SmsThread[];
   callHistory: CallRecord[];
   contacts: ContactItem[];
+  emailMessages: EmailMessage[];
   settings: AppSettings;
 }
 
@@ -23,7 +25,8 @@ const DEFAULT_SETTINGS: AppSettings = {
   minimizeToTray: true,
   desktopNotifications: true,
   mockMode: false,
-  lastDeviceId: null
+  lastDeviceId: null,
+  autoCopyEmailOtp: true
 };
 
 const PHONE_CANDIDATE_RE = /^[\d+\-\s()]{3,24}$/;
@@ -66,6 +69,7 @@ export class LocalStore {
           smsThreads: Array.isArray(parsed.smsThreads) ? parsed.smsThreads : [],
           callHistory: Array.isArray(parsed.callHistory) ? parsed.callHistory : [],
           contacts: Array.isArray(parsed.contacts) ? parsed.contacts : [],
+          emailMessages: Array.isArray(parsed.emailMessages) ? parsed.emailMessages : [],
           settings: {
             minimizeToTray:
               typeof rawSettings?.minimizeToTray === 'boolean'
@@ -82,7 +86,11 @@ export class LocalStore {
             lastDeviceId:
               typeof rawSettings?.lastDeviceId === 'string' || rawSettings?.lastDeviceId === null
                 ? rawSettings.lastDeviceId
-                : DEFAULT_SETTINGS.lastDeviceId
+                : DEFAULT_SETTINGS.lastDeviceId,
+            autoCopyEmailOtp:
+              typeof rawSettings?.autoCopyEmailOtp === 'boolean'
+                ? rawSettings.autoCopyEmailOtp
+                : DEFAULT_SETTINGS.autoCopyEmailOtp
           }
         };
       }
@@ -94,6 +102,7 @@ export class LocalStore {
       smsThreads: [],
       callHistory: [],
       contacts: [],
+      emailMessages: [],
       settings: structuredClone(DEFAULT_SETTINGS)
     };
   }
@@ -538,10 +547,69 @@ export class LocalStore {
     return record;
   }
 
+  getEmailMessages(): EmailMessage[] {
+    return [...this.data.emailMessages].sort((a, b) =>
+      b.receivedAt.localeCompare(a.receivedAt)
+    );
+  }
+
+  mergeEmailMessages(incoming: EmailMessage[], markRead = false): EmailMessage[] {
+    const existingIds = new Set(this.data.emailMessages.map((m) => m.id));
+    const newlyAdded: EmailMessage[] = [];
+    for (const item of incoming) {
+      if (existingIds.has(item.id)) continue;
+      const normalized: EmailMessage = {
+        ...item,
+        read: markRead ? true : item.read
+      };
+      this.data.emailMessages.push(normalized);
+      existingIds.add(normalized.id);
+      newlyAdded.push(normalized);
+    }
+    if (newlyAdded.length > 0) {
+      this.data.emailMessages = this.data.emailMessages
+        .sort((a, b) => b.receivedAt.localeCompare(a.receivedAt))
+        .slice(0, 200);
+      this.save();
+    }
+    return newlyAdded;
+  }
+
+  markEmailRead(emailId: string): void {
+    const target = this.data.emailMessages.find((m) => m.id === emailId);
+    if (target && !target.read) {
+      target.read = true;
+      this.save();
+    }
+  }
+
+  markAllEmailsRead(accountId?: string): void {
+    let changed = false;
+    for (const m of this.data.emailMessages) {
+      if (accountId && m.accountId !== accountId) continue;
+      if (!m.read) {
+        m.read = true;
+        changed = true;
+      }
+    }
+    if (changed) {
+      this.save();
+    }
+  }
+
+  removeEmailMessagesByAccount(accountId: string): void {
+    const before = this.data.emailMessages.length;
+    this.data.emailMessages = this.data.emailMessages.filter((m) => m.accountId !== accountId);
+    if (this.data.emailMessages.length !== before) {
+      this.save();
+    }
+  }
+
   clearAllHistory(): void {
     this.data.notifications = [];
     this.data.smsThreads = [];
     this.data.callHistory = [];
+    this.data.emailMessages = [];
     this.save();
   }
 }

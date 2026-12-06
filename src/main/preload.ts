@@ -4,6 +4,8 @@ import {
   AndroidLanStatus,
   AppSettings,
   AppStateSnapshot,
+  EmailAccountInput,
+  EmailAccountPublic,
   MockActionType
 } from '../shared/types';
 
@@ -30,6 +32,13 @@ export interface PhoneBridgeApi {
   startAndroidLan: () => Promise<AndroidLanStatus>;
   stopAndroidLan: () => Promise<AndroidLanStatus>;
   regenerateAndroidCode: () => Promise<AndroidLanStatus>;
+  addEmailAccount: (
+    input: EmailAccountInput
+  ) => Promise<{ ok: boolean; account?: EmailAccountPublic; error?: string }>;
+  removeEmailAccount: (accountId: string) => Promise<void>;
+  syncEmailsNow: () => Promise<void>;
+  markEmailRead: (emailId: string) => Promise<void>;
+  markAllEmailsRead: (accountId?: string) => Promise<void>;
   updateSettings: (patch: Partial<AppSettings>) => Promise<void>;
   clearAllHistory: () => Promise<void>;
   triggerMockAction: (action: MockActionType) => Promise<void>;
@@ -63,6 +72,11 @@ const api: PhoneBridgeApi = {
   startAndroidLan: () => ipcRenderer.invoke('pb:start-android-lan'),
   stopAndroidLan: () => ipcRenderer.invoke('pb:stop-android-lan'),
   regenerateAndroidCode: () => ipcRenderer.invoke('pb:regenerate-android-code'),
+  addEmailAccount: (input) => ipcRenderer.invoke('pb:email-add-account', input),
+  removeEmailAccount: (accountId) => ipcRenderer.invoke('pb:email-remove-account', accountId),
+  syncEmailsNow: () => ipcRenderer.invoke('pb:email-sync-now'),
+  markEmailRead: (emailId) => ipcRenderer.invoke('pb:email-mark-read', emailId),
+  markAllEmailsRead: (accountId) => ipcRenderer.invoke('pb:email-mark-all-read', accountId),
   updateSettings: (patch) => ipcRenderer.invoke('pb:update-settings', patch),
   clearAllHistory: () => ipcRenderer.invoke('pb:clear-all-history'),
   triggerMockAction: (action) => ipcRenderer.invoke('pb:trigger-mock', action),

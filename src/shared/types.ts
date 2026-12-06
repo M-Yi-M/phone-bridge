@@ -108,11 +108,62 @@ export interface AndroidLanStatus {
   lastError: string | null;
 }
 
+export type EmailProviderId =
+  | 'qq'
+  | '163'
+  | '126'
+  | 'aliyun'
+  | 'aliyun_enterprise'
+  | 'qq_exmail'
+  | 'custom';
+
+export type EmailAccountStatus = 'connected' | 'connecting' | 'error' | 'paused';
+
+export interface EmailAccountPublic {
+  id: string;
+  email: string;
+  label: string;
+  provider: EmailProviderId;
+  host: string;
+  port: number;
+  secure: boolean;
+  enabled: boolean;
+  status: EmailAccountStatus;
+  lastSyncAt: string | null;
+  lastError: string | null;
+}
+
+export interface EmailAccountInput {
+  email: string;
+  authCode: string;
+  provider: EmailProviderId;
+  label?: string;
+  host?: string;
+  port?: number;
+  secure?: boolean;
+}
+
+export interface EmailMessage {
+  id: string;
+  accountId: string;
+  accountEmail: string;
+  uid: number;
+  from: string;
+  subject: string;
+  snippet: string;
+  textBody: string;
+  receivedAt: string;
+  read: boolean;
+  extractedOtp: string | null;
+  isOtpEmail: boolean;
+}
+
 export interface AppSettings {
   minimizeToTray: boolean;
   desktopNotifications: boolean;
   mockMode: boolean;
   lastDeviceId: string | null;
+  autoCopyEmailOtp: boolean;
 }
 
 export interface AppStateSnapshot {
@@ -124,13 +175,16 @@ export interface AppStateSnapshot {
   contacts: ContactItem[];
   activeCall: CallRecord | null;
   androidLan: AndroidLanStatus;
+  emailAccounts: EmailAccountPublic[];
+  emailMessages: EmailMessage[];
+  syncingEmail: boolean;
   settings: AppSettings;
   bridgeHealthy: boolean;
   bridgeStatusText: string;
   syncingHistory: boolean;
 }
 
-export type ActiveTab = 'sms' | 'calls';
+export type ActiveTab = 'sms' | 'calls' | 'email';
 
 export type MockActionType =
   | 'toggle_connect'
@@ -138,7 +192,8 @@ export type MockActionType =
   | 'send_notification'
   | 'send_sms_otp'
   | 'send_sms_chat'
-  | 'incoming_call';
+  | 'incoming_call'
+  | 'send_email_otp';
 
 export interface BridgeCommand {
   type:

@@ -12,11 +12,29 @@ export class BleBridgeManager extends EventEmitter {
   private statusText = '正在初始化蓝牙服务...';
   private readonly projectRoot: string;
   private readonly resourcesDir: string;
+  private readonly logFilePath: string | null;
 
-  constructor(projectRoot: string, resourcesDir?: string) {
+  constructor(projectRoot: string, resourcesDir?: string, logFilePath?: string) {
     super();
     this.projectRoot = projectRoot;
     this.resourcesDir = resourcesDir ?? path.join(projectRoot, 'resources');
+    this.logFilePath = logFilePath ?? null;
+  }
+
+  private appendDiagLog(line: string): void {
+    if (!this.logFilePath) return;
+    try {
+      const dir = path.dirname(this.logFilePath);
+      if (!fs.existsSync(dir)) {
+        fs.mkdirSync(dir, { recursive: true });
+      }
+      if (fs.existsSync(this.logFilePath) && fs.statSync(this.logFilePath).size > 200 * 1024) {
+        fs.writeFileSync(this.logFilePath, '', 'utf-8');
+      }
+      fs.appendFileSync(this.logFilePath, `[${new Date().toISOString()}] ${line}\n`, 'utf-8');
+    } catch {
+      // Never block bridge events on log I/O failure
+    }
   }
 
   isHealthy(): boolean {
@@ -86,6 +104,15 @@ export class BleBridgeManager extends EventEmitter {
         if (!trimmed) return;
         try {
           const evt = JSON.parse(trimmed) as BridgeEvent;
+          if (
+            evt.type === 'ready' ||
+            evt.type === 'connection_state' ||
+            evt.type === 'notification_added' ||
+            evt.type === 'error' ||
+            evt.type === 'log'
+          ) {
+            this.appendDiagLog(`EVT ${evt.type}: ${trimmed.slice(0, 260)}`);
+          }
           if (evt.type === 'ready') {
             this.healthy = true;
             this.statusText = 'Windows 蓝牙服务已就绪';

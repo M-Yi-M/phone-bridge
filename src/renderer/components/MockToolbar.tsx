@@ -3,6 +3,7 @@ import {
   BatteryCharging,
   Bell,
   FlaskConical,
+  Mail,
   MessageSquare,
   PhoneIncoming,
   Power,
@@ -20,6 +21,7 @@ export const MockToolbar: React.FC<MockToolbarProps> = ({ onTrigger }) => {
     { action: 'random_battery', label: '变电量', icon: <BatteryCharging className="w-3 h-3" /> },
     { action: 'send_notification', label: '发通知', icon: <Bell className="w-3 h-3" /> },
     { action: 'send_sms_otp', label: '验证码短信', icon: <Sparkles className="w-3 h-3" /> },
+    { action: 'send_email_otp', label: '邮箱验证码', icon: <Mail className="w-3 h-3" /> },
     { action: 'send_sms_chat', label: '普通短信', icon: <MessageSquare className="w-3 h-3" /> },
     { action: 'incoming_call', label: '模拟来电', icon: <PhoneIncoming className="w-3 h-3" /> }
   ];

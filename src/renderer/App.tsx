@@ -3,6 +3,7 @@ import {
   AlertCircle,
   ArrowDownToLine,
   FlaskConical,
+  Mail,
   MessageSquare,
   Phone,
   Settings,
@@ -15,6 +16,7 @@ import { isSmsNotification } from '../shared/otp';
 import { Sidebar } from './components/Sidebar';
 import { DraftSmsRecipient, SmsView } from './components/SmsView';
 import { CallView } from './components/CallView';
+import { EmailView } from './components/EmailView';
 import { IncomingCallOverlay } from './components/IncomingCallOverlay';
 import { SettingsModal } from './components/SettingsModal';
 import { MockToolbar } from './components/MockToolbar';
@@ -30,6 +32,7 @@ export const App: React.FC = () => {
   const [state, setState] = useState<AppStateSnapshot | null>(null);
   const [activeTab, setActiveTab] = useState<ActiveTab>('sms');
   const [selectedSmsThreadId, setSelectedSmsThreadId] = useState<string | null>(null);
+  const [selectedEmailId, setSelectedEmailId] = useState<string | null>(null);
   const [draftSmsRecipient, setDraftSmsRecipient] = useState<DraftSmsRecipient | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [androidModalOpen, setAndroidModalOpen] = useState(false);
@@ -89,6 +92,14 @@ export const App: React.FC = () => {
       setActiveTab('calls');
       return;
     }
+    if (n.appId === 'email.imap' || n.category === 'email') {
+      setActiveTab('email');
+      if (n.subtitle) {
+        setSelectedEmailId(n.subtitle);
+        void window.phoneBridge.markEmailRead(n.subtitle);
+      }
+      return;
+    }
     const rawTitle = (n.title || '').trim().toLowerCase();
     const matchedThread = state?.smsThreads.find((t) => {
       const tid = t.threadId.trim().toLowerCase();
@@ -123,6 +134,7 @@ export const App: React.FC = () => {
   }
 
   const unreadSmsCount = state.smsThreads.reduce((sum, t) => sum + t.unreadCount, 0);
+  const unreadEmailOtpCount = state.emailMessages.filter((m) => m.isOtpEmail && !m.read).length;
   const showDisconnectedBanner =
     !bannerDismissed && !state.settings.mockMode && !state.activeDevice?.connected;
 
@@ -224,6 +236,12 @@ export const App: React.FC = () => {
                         state.activeCall.status === 'answered')
                         ? 1
                         : 0
+                  },
+                  {
+                    id: 'email' as const,
+                    label: '邮箱',
+                    icon: Mail,
+                    badge: unreadEmailOtpCount
                   }
                 ] as const
               ).map((tab) => {
@@ -336,6 +354,26 @@ export const App: React.FC = () => {
               onHangupCall={handleHangupCall}
               onStartSmsTo={handleStartSmsTo}
               onSyncHistory={() => void window.phoneBridge.syncHistory()}
+              onCopyText={(text) => void window.phoneBridge.copyToClipboard(text)}
+            />
+          )}
+
+          {activeTab === 'email' && (
+            <EmailView
+              accounts={state.emailAccounts}
+              messages={state.emailMessages}
+              syncing={state.syncingEmail}
+              autoCopyEmailOtp={state.settings.autoCopyEmailOtp}
+              selectedEmailId={selectedEmailId}
+              onSelectEmail={setSelectedEmailId}
+              onAddAccount={(input) => window.phoneBridge.addEmailAccount(input)}
+              onRemoveAccount={(id) => void window.phoneBridge.removeEmailAccount(id)}
+              onSyncNow={() => void window.phoneBridge.syncEmailsNow()}
+              onMarkRead={(id) => void window.phoneBridge.markEmailRead(id)}
+              onMarkAllRead={(accountId) => void window.phoneBridge.markAllEmailsRead(accountId)}
+              onToggleAutoCopy={(enabled) =>
+                void window.phoneBridge.updateSettings({ autoCopyEmailOtp: enabled })
+              }
               onCopyText={(text) => void window.phoneBridge.copyToClipboard(text)}
             />
           )}
