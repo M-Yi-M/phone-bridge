@@ -78,9 +78,16 @@ describe('extractEmailOtp & detectEmailProvider', () => {
         'Use code 518-294 to sign in. Visit https://example.com/verify/999999 for help.'
       )
     ).toBe('518-294');
+
+    expect(
+      extractEmailOtp(
+        'Use 328206 to set up recovery email',
+        'Google Account: Use 328206 to set up recovery email.'
+      )
+    ).toBe('328206');
   });
 
-  it('ignores non-OTP emails and standalone 4-digit years', () => {
+  it('ignores non-OTP emails, postcodes, order numbers, and standalone 4-digit years', () => {
     expect(
       extractEmailOtp(
         '2026 年度账单已生成',
@@ -92,6 +99,22 @@ describe('extractEmailOtp & detectEmailProvider', () => {
       extractEmailOtp(
         'Your verification notice',
         'Copyright 2026 Example Corp. Please visit https://example.com/2026/123456'
+      )
+    ).toBeNull();
+
+    // Real false-positive sample #1: marketing email mentioning "Claude Code" + Singapore postcode
+    expect(
+      extractEmailOtp(
+        'Welcome to ego lite',
+        'ego lite is a browser built for AI agents. Give your Claude Code, Codex, or Cursor a real browser.\n---\nCitro Labs Pte. Ltd., 67 Ayer Rajah Crescent, #02-10, Singapore 139950'
+      )
+    ).toBeNull();
+
+    // Real false-positive sample #2: shipping notification with order number
+    expect(
+      extractEmailOtp(
+        'Bawodu发货通知，订单号 1764，日期 2026-12-06',
+        '您的订单号 1764 已发货，感谢支持。'
       )
     ).toBeNull();
   });

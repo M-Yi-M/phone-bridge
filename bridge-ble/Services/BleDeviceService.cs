@@ -714,11 +714,13 @@ public sealed class BleDeviceService : IAsyncDisposable
 
             ReleaseGattSubscriptions();
 
-            // Always fetch fresh Uncached services after disposing previous handles
-            var gattResult = await device.GetGattServicesAsync(BluetoothCacheMode.Uncached);
+            // Prefer Cached first (instant, avoids WinRT Uncached hangs on iPhone reconnect);
+            // fall back to Uncached with an 8s timeout only if Cached fails.
+            var gattResult = await device.GetGattServicesAsync(BluetoothCacheMode.Cached);
             if (gattResult.Status != GattCommunicationStatus.Success || gattResult.Services.Count == 0)
             {
-                gattResult = await device.GetGattServicesAsync(BluetoothCacheMode.Cached);
+                using var uncachedCts = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+                gattResult = await device.GetGattServicesAsync(BluetoothCacheMode.Uncached).AsTask(uncachedCts.Token);
             }
             if (gattResult.Status != GattCommunicationStatus.Success)
             {

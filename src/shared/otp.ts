@@ -88,7 +88,13 @@ export function detectEmailProvider(email: string): EmailProviderId {
 }
 
 const OTP_CONTEXT_PATTERN =
-  /(?:验证码|校验码|动态码|确认码|安全码|登录码|取件码|一次性密码|code|otp|passcode|verification|verify|one-time|security code)/i;
+  /(?:验证码|校验码|动态码|确认码|安全码|登录码|取件码|一次性密码|\b(?:verification\s+code|security\s+code|login\s+code|passcode|otp|verification)\b)/i;
+
+const EMAIL_OTP_CONTEXT_PATTERN =
+  /(?:验证码|校验码|动态码|确认码|安全码|登录码|一次性密码|\b(?:verification\s+code|security\s+code|login\s+code|sign[- ]?in\s+code|auth(?:entication)?\s+code|confirm(?:ation)?\s+code|recovery\s+code|one[- ]?time\s+(?:code|passcode|password)|passcode|otp|2fa|two[- ]?factor|verify\s+(?:your|this|email|device|account|identity)|confirm\s+(?:your|this)\s+email|set\s+up\s+recovery)\b)/i;
+
+const NON_OTP_NUMBER_PREFIX_RE =
+  /(?:订单号?|运单号?|快递单号?|单号|流水号|编号|邮编|邮政编码|电话|手机|客服|热线|金额|价格|合计|order\s*(?:id|no\.?|number|#)?|invoice\s*(?:id|no\.?|#)?|tracking\s*(?:id|no\.?|#)?|zip(?:\s*code)?|postal(?:\s*code)?|singapore|street|road|ave(?:nue)?|crescent|#)\s*[:：#\-]?\s*$/i;
 
 const OTP_CODE_PATTERNS: RegExp[] = [
   /(?:验证码|校验码|动态码|确认码|安全码|登录码|取件码|code|otp|passcode|verification)[^0-9]{0,12}(\d{4,8})\b/i,
@@ -99,9 +105,11 @@ const EMAIL_OTP_PATTERNS: RegExp[] = [
   // Google style: G-328698 (extract 6 digits)
   /\bG-(\d{6})\b/i,
   // Explicit CN/EN label followed by hyphenated 6-digit code like 123-456
-  /(?:验证码|校验码|动态码|安全码|verification\s+code|security\s+code|login\s+code|passcode|otp|\bcode\b)[\s:：为是\-—]*(\d{3}-\d{3})\b/i,
+  /(?:验证码|校验码|动态码|安全码|verification\s+code|security\s+code|login\s+code|passcode|\botp\b|\buse\s+code\b)[\s:：为是\-—]*(\d{3}-\d{3})\b/i,
   // Explicit CN/EN label followed by 4-8 digits (allowing colon/spaces/newlines)
-  /(?:验证码|校验码|动态码|确认码|安全码|登录码|一次性密码|verification\s+code|security\s+code|login\s+code|one-time\s+(?:code|passcode|password)|passcode|otp|\bcode\b)[\s:：为是()【】[\]\-—]*(\d{4,8})\b/i,
+  /(?:验证码|校验码|动态码|确认码|安全码|登录码|一次性密码|verification\s+code|security\s+code|login\s+code|sign[- ]?in\s+code|one[- ]?time\s+(?:code|passcode|password)|passcode|\botp\b|\buse\s+code\b)[\s:：为是()【】[\]\-—]*(\d{4,8})\b/i,
+  // Explicit "Use 328206 to set up / verify / sign in"
+  /\buse\s+(\d{4,8})\s+to\s+(?:verify|confirm|sign\s+in|log\s+in|set\s+up|reset|continue)/i,
   // Code before CN/EN suffix
   /\b(\d{4,8})\b[\s，,。.!！]*(?:是您的|为您的|用于|内有效|分钟内有效|is your|is the|expires in)/i,
   // Standalone 6-digit code on its own line (very common in HTML-to-text emails like GitHub/OpenAI/Cloudflare)
@@ -112,6 +120,11 @@ function isLikelyYear(token: string): boolean {
   if (!/^\d{4}$/.test(token)) return false;
   const num = Number(token);
   return num >= 1900 && num <= 2099;
+}
+
+function hasNonOtpPrefix(text: string, matchIndex: number): boolean {
+  const before = text.slice(Math.max(0, matchIndex - 32), matchIndex);
+  return NON_OTP_NUMBER_PREFIX_RE.test(before);
 }
 
 function stripUrlsAndEmails(text: string): string {
@@ -143,7 +156,8 @@ export function extractOtpCode(text: string): string | null {
 
 /**
  * Extracts a verification code from an email subject + plain-text body,
- * filtering out URLs, email addresses, and standalone 4-digit years.
+ * requiring strong OTP context and filtering out URLs, addresses/postcodes,
+ * order numbers, and standalone 4-digit years.
  */
 export function extractEmailOtp(subject: string, textBody: string): string | null {
   const cleanSubject = (subject || '').trim();
@@ -151,29 +165,41 @@ export function extractEmailOtp(subject: string, textBody: string): string | nul
   const combined = cleanSubject ? `${cleanSubject}\n${cleanBody}` : cleanBody;
   if (!combined.trim()) return null;
 
-  // Require OTP context somewhere in subject or body before extracting
-  if (!OTP_CONTEXT_PATTERN.test(combined)) {
+  // Require strong OTP verification context (ignores generic words like "Claude Code" or "Codex")
+  if (!EMAIL_OTP_CONTEXT_PATTERN.test(combined)) {
     return null;
   }
 
   for (const pattern of EMAIL_OTP_PATTERNS) {
     const match = combined.match(pattern);
     const candidate = match?.[1]?.trim();
-    if (candidate && !isLikelyYear(candidate)) {
-      return candidate;
+    if (!candidate || isLikelyYear(candidate)) continue;
+    const tokenOffset =
+      typeof match?.index === 'number'
+        ? match.index + match[0].indexOf(candidate)
+        : -1;
+    if (tokenOffset >= 0 && hasNonOtpPrefix(combined, tokenOffset)) {
+      continue;
     }
+    return candidate;
   }
 
-  // Fallback: prefer 6-digit code, then 4-8 digit non-year token
-  const sixDigit = combined.match(/\b(\d{6})\b/);
-  if (sixDigit?.[1]) {
-    return sixDigit[1];
+  // Scoped fallback: only match a 6-digit code in the subject, or within 80 chars of an OTP keyword
+  const subjectSix = cleanSubject.match(/\b(\d{6})\b/);
+  if (
+    subjectSix?.[1] &&
+    typeof subjectSix.index === 'number' &&
+    !hasNonOtpPrefix(cleanSubject, subjectSix.index)
+  ) {
+    return subjectSix[1];
   }
 
-  const allDigits = combined.matchAll(/\b(\d{4,8})\b/g);
-  for (const m of allDigits) {
+  for (const m of combined.matchAll(/\b(\d{6})\b/g)) {
     const token = m[1];
-    if (token && !isLikelyYear(token)) {
+    const idx = m.index ?? -1;
+    if (!token || idx < 0 || hasNonOtpPrefix(combined, idx)) continue;
+    const windowText = combined.slice(Math.max(0, idx - 80), Math.min(combined.length, idx + 80));
+    if (EMAIL_OTP_CONTEXT_PATTERN.test(windowText)) {
       return token;
     }
   }

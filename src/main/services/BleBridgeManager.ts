@@ -108,6 +108,8 @@ export class BleBridgeManager extends EventEmitter {
             evt.type === 'ready' ||
             evt.type === 'connection_state' ||
             evt.type === 'notification_added' ||
+            evt.type === 'incoming_call' ||
+            evt.type === 'call_ended' ||
             evt.type === 'error' ||
             evt.type === 'log'
           ) {

@@ -10,7 +10,12 @@ import {
   SmsMessage,
   SmsThread
 } from '../../shared/types';
-import { extractOtpCode, isSmsNotification, resolveAppDisplayName } from '../../shared/otp';
+import {
+  extractEmailOtp,
+  extractOtpCode,
+  isSmsNotification,
+  resolveAppDisplayName
+} from '../../shared/otp';
 
 export interface PersistedData {
   notifications: PhoneNotification[];
@@ -69,7 +74,16 @@ export class LocalStore {
           smsThreads: Array.isArray(parsed.smsThreads) ? parsed.smsThreads : [],
           callHistory: Array.isArray(parsed.callHistory) ? parsed.callHistory : [],
           contacts: Array.isArray(parsed.contacts) ? parsed.contacts : [],
-          emailMessages: Array.isArray(parsed.emailMessages) ? parsed.emailMessages : [],
+          emailMessages: Array.isArray(parsed.emailMessages)
+            ? parsed.emailMessages.map((m) => {
+                const reExtracted = extractEmailOtp(m.subject || '', m.textBody || m.snippet || '');
+                return {
+                  ...m,
+                  extractedOtp: reExtracted,
+                  isOtpEmail: Boolean(reExtracted)
+                };
+              })
+            : [],
           settings: {
             minimizeToTray:
               typeof rawSettings?.minimizeToTray === 'boolean'

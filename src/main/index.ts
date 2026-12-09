@@ -46,6 +46,9 @@ function getResourcesDir(projectRoot: string): string {
 let mainWindow: BrowserWindow | null = null;
 let toastWindow: BrowserWindow | null = null;
 let toastHideTimer: NodeJS.Timeout | null = null;
+let callToastWindow: BrowserWindow | null = null;
+let callToastHideTimer: NodeJS.Timeout | null = null;
+let activeCallToastUid: number | null = null;
 let lastToastCopyText = '';
 let tray: Tray | null = null;
 let isQuitting = false;
@@ -258,6 +261,132 @@ function showFloatingToast(title: string, body: string, options?: ToastOptions):
       toastWindow.hide();
     }
   }, 10000);
+}
+
+function hideIncomingCallToast(): void {
+  activeCallToastUid = null;
+  if (callToastHideTimer) {
+    clearTimeout(callToastHideTimer);
+    callToastHideTimer = null;
+  }
+  if (callToastWindow && !callToastWindow.isDestroyed()) {
+    callToastWindow.hide();
+  }
+}
+
+function respondToIncomingCall(uid: number, action: 'positive' | 'negative'): void {
+  if (!store.getSettings().mockMode) {
+    bleBridge.send({ type: 'perform_action', uid, action });
+  }
+  const targetCallId = activeCall?.uid === uid ? activeCall.id : undefined;
+  const status = action === 'positive' ? 'answered' : 'declined';
+  const updated = store.updateCallStatus(uid, status, targetCallId);
+  if (activeCall?.uid === uid) {
+    activeCall = action === 'positive' ? updated : null;
+    if (action === 'positive' && updated) {
+      const answeredId = updated.id;
+      setTimeout(() => {
+        if (activeCall?.id === answeredId) {
+          store.updateCallStatus(uid, 'ended', answeredId);
+          activeCall = null;
+          broadcastState();
+        }
+      }, 4000);
+    }
+  }
+  hideIncomingCallToast();
+  broadcastState();
+}
+
+function showIncomingCallToast(call: CallRecord): void {
+  const workArea = screen.getPrimaryDisplay().workArea;
+  const width = 360;
+  const height = 152;
+  const x = workArea.x + workArea.width - width - 16;
+  const y = workArea.y + workArea.height - height - 16;
+
+  activeCallToastUid = call.uid;
+
+  if (!callToastWindow || callToastWindow.isDestroyed()) {
+    callToastWindow = new BrowserWindow({
+      width,
+      height,
+      x,
+      y,
+      frame: false,
+      transparent: true,
+      alwaysOnTop: true,
+      skipTaskbar: true,
+      resizable: false,
+      movable: false,
+      show: false,
+      webPreferences: {
+        contextIsolation: true,
+        nodeIntegration: false
+      }
+    });
+    callToastWindow.setAlwaysOnTop(true, 'screen-saver');
+    callToastWindow.webContents.on('will-navigate', (event, url) => {
+      event.preventDefault();
+      const uid = activeCallToastUid;
+      if (url.startsWith('phonebridge://call-accept') && typeof uid === 'number') {
+        respondToIncomingCall(uid, 'positive');
+      } else if (url.startsWith('phonebridge://call-decline') && typeof uid === 'number') {
+        respondToIncomingCall(uid, 'negative');
+      } else {
+        hideIncomingCallToast();
+      }
+    });
+    callToastWindow.on('closed', () => {
+      callToastWindow = null;
+    });
+  } else {
+    callToastWindow.setBounds({ x, y, width, height });
+  }
+
+  const subtitleText = call.subtitle ? `${call.subtitle} · 正在呼叫您的手机` : '正在呼叫您的手机';
+  const html = `<!doctype html><html><head><meta charset="utf-8"><style>
+    html,body{margin:0;padding:0;background:transparent;font-family:"Microsoft YaHei UI","Segoe UI",sans-serif;overflow:hidden;user-select:none;}
+    .card{position:relative;box-sizing:border-box;width:360px;height:152px;background:rgba(28,24,23,0.98);border:1px solid rgba(52,211,153,0.55);border-radius:16px;padding:14px 16px 14px 16px;color:#f5f2f0;box-shadow:0 14px 32px rgba(0,0,0,0.58);display:flex;flex-direction:column;justify-content:space-between;}
+    .close{position:absolute;top:10px;right:10px;width:24px;height:24px;border-radius:7px;border:none;background:transparent;color:#9b928d;font-size:15px;line-height:24px;text-align:center;cursor:pointer;}
+    .close:hover{background:rgba(255,255,255,0.1);color:#fff;}
+    .top{display:flex;align-items:center;gap:10px;padding-right:24px;}
+    .badge{width:38px;height:38px;border-radius:999px;background:rgba(16,185,129,0.18);border:1px solid rgba(52,211,153,0.45);display:flex;align-items:center;justify-content:center;font-size:18px;flex-shrink:0;}
+    .info{min-width:0;flex:1;}
+    .label{font-size:11px;color:#6ee7b7;font-weight:600;display:flex;align-items:center;gap:6px;margin-bottom:2px;}
+    .dot{width:7px;height:7px;border-radius:999px;background:#34d399;display:inline-block;}
+    .caller{font-size:16px;font-weight:700;color:#ffffff;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+    .sub{font-size:11.5px;color:#b8afa9;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:1px;}
+    .actions{display:flex;gap:10px;margin-top:8px;}
+    .btn{flex:1;height:38px;border:none;border-radius:10px;font-size:13px;font-weight:700;cursor:pointer;display:flex;align-items:center;justify-content:center;gap:6px;transition:filter 0.15s;}
+    .btn:hover{filter:brightness(1.1);}
+    .decline{background:#dc2626;color:#fff;}
+    .accept{background:#10b981;color:#081c15;}
+  </style></head><body>
+    <div class="card">
+      <button class="close" title="仅隐藏浮窗" onclick="location.href='phonebridge://dismiss'">×</button>
+      <div class="top">
+        <div class="badge">📞</div>
+        <div class="info">
+          <div class="label"><span class="dot"></span>来电提醒</div>
+          <div class="caller">${escapeHtml(call.caller)}</div>
+          <div class="sub">${escapeHtml(subtitleText)}</div>
+        </div>
+      </div>
+      <div class="actions">
+        <button class="btn decline" onclick="location.href='phonebridge://call-decline'">挂断 / 拒接</button>
+        <button class="btn accept" onclick="location.href='phonebridge://call-accept'">接听电话</button>
+      </div>
+    </div>
+  </body></html>`;
+
+  void callToastWindow.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`);
+  callToastWindow.showInactive();
+
+  if (callToastHideTimer) clearTimeout(callToastHideTimer);
+  callToastHideTimer = setTimeout(() => {
+    hideIncomingCallToast();
+  }, 65_000);
 }
 
 function showDesktopToast(title: string, body: string, options?: ToastOptions): void {
@@ -526,10 +655,7 @@ function handleBridgeEvent(evt: BridgeEvent): void {
           evt.subtitle,
           evt.timestamp
         );
-        showDesktopToast('来电提醒', `${activeCall.caller} 正在呼叫您的 iPhone`);
-        if (mainWindow && mainWindow.isMinimized()) {
-          mainWindow.restore();
-        }
+        showIncomingCallToast(activeCall);
       }
       break;
     }
@@ -540,6 +666,9 @@ function handleBridgeEvent(evt: BridgeEvent): void {
         store.updateCallStatus(evt.uid, nextStatus, targetCallId);
         if (activeCall?.uid === evt.uid) {
           activeCall = null;
+        }
+        if (activeCallToastUid === evt.uid) {
+          hideIncomingCallToast();
         }
       }
       break;
@@ -989,26 +1118,7 @@ function registerIpcHandlers(): void {
   });
 
   ipcMain.handle('pb:respond-call', (_e, uid: number, action: 'positive' | 'negative') => {
-    if (!store.getSettings().mockMode) {
-      bleBridge.send({ type: 'perform_action', uid, action });
-    }
-    const targetCallId = activeCall?.uid === uid ? activeCall.id : undefined;
-    const status = action === 'positive' ? 'answered' : 'declined';
-    const updated = store.updateCallStatus(uid, status, targetCallId);
-    if (activeCall?.uid === uid) {
-      activeCall = action === 'positive' ? updated : null;
-      if (action === 'positive' && updated) {
-        const answeredId = updated.id;
-        setTimeout(() => {
-          if (activeCall?.id === answeredId) {
-            store.updateCallStatus(uid, 'ended', answeredId);
-            activeCall = null;
-            broadcastState();
-          }
-        }, 4000);
-      }
-    }
-    broadcastState();
+    respondToIncomingCall(uid, action);
   });
 
   ipcMain.handle('pb:start-android-lan', async () => {
@@ -1074,7 +1184,7 @@ function registerIpcHandlers(): void {
       case 'incoming_call': {
         const call = mockSim.createSampleIncomingCall();
         activeCall = store.addIncomingCall(call.uid, call.caller, call.subtitle, call.timestamp);
-        showDesktopToast('来电提醒', `${call.caller} 正在呼叫您的 iPhone`);
+        showIncomingCallToast(activeCall);
         break;
       }
       case 'send_email_otp': {
@@ -1313,10 +1423,7 @@ app.whenReady().then(async () => {
         payload.subtitle,
         payload.timestamp
       );
-      showDesktopToast('来电提醒', `${activeCall.caller} 正在呼叫您的手机`);
-      if (mainWindow && mainWindow.isMinimized()) {
-        mainWindow.restore();
-      }
+      showIncomingCallToast(activeCall);
       broadcastState();
     }
   );
@@ -1327,6 +1434,7 @@ app.whenReady().then(async () => {
       store.updateCallStatus(activeCall.uid, nextStatus, activeCall.id);
       activeCall = null;
     }
+    hideIncomingCallToast();
     broadcastState();
   });
 
