@@ -31,6 +31,7 @@ bleService.EnsureAncsAdvertisementStarted();
 var pbapMapService = new PbapMapService();
 using var hfpCallService = new HfpCallService();
 var bleCmdLock = new SemaphoreSlim(1, 1);
+int connectInFlightOrQueued = 0;
 
 void DispatchBleCommand(Func<Task> action)
 {
@@ -76,8 +77,22 @@ while ((line = await Console.In.ReadLineAsync()) != null)
             case "connect":
                 if (!string.IsNullOrWhiteSpace(cmd.DeviceId))
                 {
-                    var deviceId = cmd.DeviceId;
-                    DispatchBleCommand(() => bleService.ConnectAsync(deviceId));
+                    // Coalesce duplicate connect commands so periodic reconnect polls never pile up
+                    if (Interlocked.CompareExchange(ref connectInFlightOrQueued, 1, 0) == 0)
+                    {
+                        var deviceId = cmd.DeviceId;
+                        DispatchBleCommand(async () =>
+                        {
+                            try
+                            {
+                                await bleService.ConnectAsync(deviceId);
+                            }
+                            finally
+                            {
+                                Interlocked.Exchange(ref connectInFlightOrQueued, 0);
+                            }
+                        });
+                    }
                 }
                 break;
             case "disconnect":

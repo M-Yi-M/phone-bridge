@@ -283,6 +283,16 @@ public sealed class BleDeviceService : IAsyncDisposable
 
     public async Task ConnectAsync(string deviceId)
     {
+        // Idempotent guard: never tear down a healthy, already-subscribed connection on duplicate poll
+        if (_activeDevice != null &&
+            string.Equals(_activeDeviceId, deviceId, StringComparison.Ordinal) &&
+            _activeDevice.ConnectionStatus == BluetoothConnectionStatus.Connected &&
+            _ancsSubscribed)
+        {
+            EmitConnectionState(_activeDevice, true);
+            return;
+        }
+
         await DisconnectAsync();
         EnsureAncsAdvertisementStarted();
 
@@ -856,7 +866,33 @@ public sealed class BleDeviceService : IAsyncDisposable
                 return;
             }
 
+            JsonRpcWriter.EmitLog($"[ANCS-NS] evt={evt.EventId} cat={evt.CategoryId} flags={evt.EventFlags} uid={evt.NotificationUid}");
             _pendingEvents[evt.NotificationUid] = evt;
+
+            if (evt.CategoryId == AncsCategoryId.IncomingCall && evt.EventId == AncsEventId.NotificationAdded)
+            {
+                uint callUid = evt.NotificationUid;
+                string devId = _activeDevice?.DeviceId ?? "unknown";
+                // Fallback: if DataSource takes >600ms or omits attributes on iOS, still emit incoming_call so user can answer
+                _ = Task.Run(async () =>
+                {
+                    await Task.Delay(600);
+                    if (_pendingEvents.TryGetValue(callUid, out var stillPending) &&
+                        stillPending.CategoryId == AncsCategoryId.IncomingCall)
+                    {
+                        JsonRpcWriter.EmitLog($"[ANCS-CALL] DataSource 延迟，兜底弹出实时来电卡片 (UID={callUid})");
+                        JsonRpcWriter.Emit(new
+                        {
+                            type = "incoming_call",
+                            deviceId = devId,
+                            uid = callUid,
+                            caller = "iPhone 来电",
+                            subtitle = "正在响铃（点击接听或拒接）",
+                            timestamp = DateTime.UtcNow.ToString("O")
+                        });
+                    }
+                });
+            }
 
             if (_controlPoint != null)
             {
